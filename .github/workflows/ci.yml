@@ -1,0 +1,25 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.24
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: blood pkg fetch
+      - run: blood check && git diff --exit-code package.lock
+      - run: blood lint
+      - run: blood test
+      - run: blood test --release --skip-tag property
+      - run: blood test --seeds 200 --tag property
+      - run: blood build socketio_chat.main -o /tmp/chat
+      - run: interop/run.sh

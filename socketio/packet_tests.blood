@@ -1,0 +1,161 @@
+/// The packet codecs: the examples of the protocol documents, refusals, and round trips.
+namespace socketio
+
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+priv fn holds(got: Option<[u8]>, want: [u8]) -> bool { if got is .Some(bytes) { bytes == want } else { false } }
+
+/// Decodes `text`, then its attachments.
+priv fn decode_all(text: str, attachments: Vec<Vec<u8>>) -> Option<Packet> fails { BadPacket } {
+    let d = Decoder.new(10)
+    let p = d.text(text)?
+    for bytes in attachments {
+        if p is .Some(_) { fail BadPacket { reason: "complete too early" } }
+        p = d.binary(bytes.clone())?
+    }
+    p
+}
+
+test "examples of the protocol document" {
+    let texts = [
+        "0", "0/admin,{\"sid\":\"oSO0OpakMV_3jnilAAAA\"}", "4{\"message\":\"Not authorized\"}", "2[\"foo\"]",
+        "2/admin,[\"bar\"]", "212[\"foo\"]", "3/admin,13[\"bar\"]", "1/admin,",
+    ]
+    for text in texts {
+        let .Some(p) = decode_all(text, [])? else { assert false; return }
+        assert p.encode() == text
+    }
+    let text = "52-/admin,7[\"baz\",{\"_placeholder\":true,\"num\":0},{\"_placeholder\":true,\"num\":1}]"
+    let .Some(p) = decode_all(text, [[1, 2], [3, 4]])? else { assert false; return }
+    assert p.encode() == text
+    let .Event { nsp, id, name, args } = p else { assert false; return }
+    assert nsp == "/admin"
+    assert id == .Some(7)
+    assert name == "baz"
+    assert holds(args.binary(1), [3, 4])
+}
+
+test "arguments keep their exact text" {
+    let text = "2[\"n\",1.10,-0,1e400,123456789012345678901234567890,{\"b\":1,\"a\":2},\"\\u0001\"]"
+    let .Some(p) = decode_all(text, [])? else { assert false; return }
+    assert p.encode() == text
+}
+
+test "typed and nested arguments" {
+    let a = Args.text("x")
+    a.push_json(7u64)
+    let inner = a.attach([9])
+    a.push(std.json.Value.parse("{\"file\":${inner.encode()}}")?)
+    assert a.at<str>(0)? == "x"
+    assert a.at<u64>(1)? == 7
+    assert a.at<Option<u64>>(9)? == .None
+    assert (try a.at<u64>(0)) is .Err(_)
+    assert a.binary(0) is .None
+    assert a.binary(9) is .None
+    let .Some(object) = a.values.get_view(2) else { assert false; return }
+    let .Some(file) = object.get_view("file") else { assert false; return }
+    assert holds(a.resolve(file), [9])
+    // A placeholder that points nowhere is not binary.
+    let b = Args.new()
+    b.push(json("{\"_placeholder\":true,\"num\":3}")?)
+    b.push(json("{\"_placeholder\":true,\"num\":-1}")?)
+    assert b.binary(0) is .None
+    assert b.binary(1) is .None
+}
+
+test "invalid packets are refused" {
+    let bad = [
+        "", "7", "abc", "2", "2{}", "2[]", "2[{}]", "2[null]", "2[\"a\"", "2[\"a\"]x", "2abc[\"a\"]", "2[\"connect\"]",
+        "2[\"disconnect\"]", "299999999999999999999[\"a\"]", "3[1]", "3{}", "31", "0[]", "0\"x\"", "1{}", "4", "41", "4[]",
+        "5[\"a\"]", "5-[\"a\"]", "511-[\"a\"]", "51[\"a\"]", "599999999999999999999-[\"a\"]", "2/admin", "2/admin,",
+    ]
+    let accepted: Vec<str> = []
+    for text in bad {
+        let d = Decoder.new(10)
+        if (try d.text(text)) is .Ok(_) { accepted.push(text.clone()) }
+    }
+    assert accepted == []
+}
+
+test "text that starts with a wide character is refused, not cut" {
+    for text in ["é", "ñ1", "🦤", "/é", "2é", "2/é", "2/é,é", "51-é", "2[\"é"] {
+        let d = Decoder.new(10)
+        assert (try d.text(text)) is .Err(_)
+    }
+    for text in ["é", "🦤", "4a\u{1e}é", "bé"] { assert (try engine.decode_payload(text)) is .Err(_) }
+}
+
+test "attachments must come when announced, and only then" {
+    let d = Decoder.new(10)
+    assert (try d.binary([1])) is .Err(_)
+    assert d.text("51-[\"a\",{\"_placeholder\":true,\"num\":0}]")? is .None
+    assert (try d.text("2[\"b\"]")) is .Err(_)
+    assert d.binary([1])? is .Some(_)
+    assert (try d.binary([1])) is .Err(_)
+    let none = Decoder.new(0)
+    assert (try none.text("51-[\"a\",{\"_placeholder\":true,\"num\":0}]")) is .Err(_)
+}
+
+priv fn draw_value(mut t: std.Tape, depth: u64) -> std.json.Value {
+    match t.pick(if depth == 0 { 4 } else { 6 }) {
+        0 => .Null
+        1 => .Bool { value: t.bool() }
+        2 => std.json.Value.from_i64(t.int_span(-1_000_000, 1_000_000))
+        3 => .Str { value: t.utf8(12) }
+        4 => {
+            let items = std.buf.new<std.json.Value>()
+            for _ in 0..t.pick(4) { items.push(draw_value(mut t, depth - 1)) }
+            .List { items: move items }
+        }
+        _ => {
+            let keys = std.buf.new<str>()
+            let values = std.buf.new<std.json.Value>()
+            for _ in 0..t.pick(4) {
+                keys.push(t.utf8(6))
+                values.push(draw_value(mut t, depth - 1))
+            }
+            .Object { keys: move keys, values: move values }
+        }
+    }
+}
+
+@tag("property")
+test "any event and acknowledgement survives a round trip" (seed: u64, mut t: std.Tape) {
+    let args = Args.new()
+    for _ in 0..t.pick(4) { args.push(draw_value(mut t, 2)) }
+    for _ in 0..t.pick(3) { args.push_binary(t.bytes(20).view_of()) }
+    let nsp = if t.bool() { "/" } else { "/n${t.pick(1000)}" }
+    let id: Option<u64> = if t.bool() { .Some(t.pick_any()) } else { .None }
+    let name = "e${t.utf8(8)}"
+    let sent = Packet.Event { nsp: nsp.clone(), id, name, args: args.clone() }
+    assert decode_all(sent.encode(), args.attachments)? == .Some(sent.clone())
+    let ack = Packet.Ack { nsp, id: id ?? 0, args: args.clone() }
+    assert decode_all(ack.encode(), args.attachments)? == .Some(ack.clone())
+}
+
+@tag("property")
+test "no text breaks the decoder" (seed: u64, mut t: std.Tape) {
+    let alphabet = ["0", "1", "2", "3", "4", "5", "6", "-", "/", ",", "[", "]", "{", "}", "\"", "a", ":", "9", "é", "\\", "[\"a\"]"]
+    let text = ""
+    for _ in 0..t.pick(12) { text.push(alphabet[t.pick(alphabet.len)]) }
+    let d = Decoder.new(3)
+    // What is accepted can be written again, and means the same.
+    assert if (try d.text(text)) is .Ok(.Some(p)) { decode_all(p.encode(), [])? == .Some(p.clone()) } else { true }
+    let _ = try d.binary(t.bytes(3))
+    let _ = try engine.decode_payload(text)
+    let _ = try engine.decode_payload(t.bytes(40).view_of())
+}
+
+@tag("property")
+test "any polling payload survives a round trip" (seed: u64, mut t: std.Tape) {
+    let packets: Vec<engine.Packet> = []
+    for _ in 0..1 + t.pick(5) {
+        packets.push(match t.pick(4) {
+            0 => .Ping { data: "" }
+            1 => .Noop
+            2 => .Message { message: .Binary { bytes: t.bytes(30) } }
+            _ => .Message { message: .Text { text: t.utf8(20).replace("\u{1e}", "") } }
+        })
+    }
+    assert engine.decode_payload(engine.encode_payload(packets.clone()).view_of())? == packets
+}

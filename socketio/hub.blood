@@ -1,0 +1,413 @@
+namespace socketio
+
+/// One client in one namespace. A handle: copy it, compare it, use it as a map key. It stays
+/// valid as a key after the client leaves, and never names another client.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct Socket {
+    pub id: u64,
+}
+
+/// What a client did.
+@derive(std.Eq, std.Show)
+pub enum Incoming {
+    /// A client asks to join `nsp`. Answer with [[Hub.accept]] or [[Hub.refuse]]. `auth` is what
+    /// the client passed as `auth`, or an empty object.
+    Connect { socket: Socket, nsp: str, auth: std.json.Value },
+    /// A client emitted an event. When `ack` is set it waits for [[Hub.reply]] with that id.
+    Event { socket: Socket, name: str, args: Args, ack: Option<u64> },
+    /// A client answered the event that [[Hub.emit_ack]] sent with this `id`.
+    Ack { socket: Socket, id: u64, args: Args },
+    /// A request outside the Socket.IO path, when [[Options.http]] is on. Answer with
+    /// [[Server.respond]]: the client waits until then.
+    Http { request: HttpRequest },
+    /// An accepted client left. The handle no longer sends anything.
+    Disconnect { socket: Socket, nsp: str, reason: engine.Reason },
+}
+
+@derive(std.Eq, std.Show)
+pub struct HttpRequest {
+    /// Names the request in [[Server.respond]].
+    pub id: u64,
+    pub method: http.Method,
+    pub path: str,
+    pub query: str,
+    /// The header lines as received.
+    pub headers: str,
+    pub body: Vec<u8>,
+}
+
+/// Who receives a broadcast: a whole namespace, or one room of it.
+@derive(std.Eq, std.Show)
+pub struct To {
+    pub nsp: str = "/",
+    pub room: Option<str> = .None,
+    pub except: Option<Socket> = .None,
+}
+
+priv struct Peer {
+    priv gen: u64 = 1,
+    priv live: bool = false,
+    priv accepted: bool = false,
+    priv sid: str = "",
+    priv session: u64 = 0,
+    priv nsp: str = "/",
+    /// Keys into `Hub.rooms`.
+    priv rooms: Vec<str> = [],
+    priv next_ack: u64 = 0,
+    priv acks: Vec<u64> = [],
+}
+
+priv struct Session {
+    priv id: u64,
+    priv decoder: Decoder,
+    priv sockets: Vec<Socket> = [],
+    /// Whether it ever asked to join a namespace, which must be the first thing a client does.
+    priv greeted: bool = false,
+    /// Sent something invalid: whatever else it sent is ignored.
+    priv broken: bool = false,
+}
+
+/// The Socket.IO side of a server, without I/O: namespaces, rooms, events and acknowledgements
+/// over the sessions of an [[engine.Engine]]. A [[Server]] owns one as `io`.
+pub struct Hub {
+    pub engine: engine.Engine,
+    priv max_attachments: u64,
+    priv connect_timeout_ns: u64,
+    priv peers: Vec<Peer> = [],
+    priv free: Vec<u64> = [],
+    /// Indexed by the low half of the session id.
+    priv sessions: Vec<Session> = [],
+    /// `nsp` alone holds everybody in the namespace, `nsp,room` a room. No namespace has a comma.
+    priv rooms: Map<str, Vec<Socket>>,
+    /// Sessions that must join a namespace, by deadline, oldest first.
+    priv waiting: Vec<(u64, u64)> = [],
+    /// Newest first.
+    priv events: Vec<engine.Event> = [],
+    priv incoming: Vec<Incoming> = [],
+    priv now: u64 = 0,
+}
+
+pub fn Hub.new(move config: engine.Config, max_attachments: u64, connect_timeout_ms: u64) -> Hub {
+    Hub {
+        engine: engine.Engine.new(move config),
+        max_attachments,
+        connect_timeout_ns: connect_timeout_ms * 1_000_000,
+        rooms: Map.new<str, Vec<Socket>>(),
+    }
+}
+
+priv fn Hub.find(h: Hub, socket: Socket) -> Option<u64> {
+    let i = socket.id & 0xffff_ffff
+    if i < h.peers.len() && h.peers[i].live && h.peers[i].gen == socket.id >> 32 { .Some(i) } else { .None }
+}
+
+priv fn Hub.joined(h: Hub, socket: Socket) -> Option<u64> {
+    let .Some(i) = h.find(socket) else { return .None }
+    if h.peers[i].accepted { .Some(i) } else { .None }
+}
+
+/// Whether `socket` is accepted and still here.
+pub fn Hub.is_connected(h: Hub, socket: Socket) -> bool { h.joined(socket) is .Some(_) }
+
+/// The public id of `socket`, the one its client sees as `socket.id`.
+pub fn Hub.sid(h: Hub, socket: Socket) -> Option<str> {
+    let .Some(i) = h.find(socket) else { return .None }
+    if h.peers[i].accepted { .Some(h.peers[i].sid.clone()) } else { .None }
+}
+
+pub fn Hub.nsp(h: Hub, socket: Socket) -> Option<str> {
+    let .Some(i) = h.find(socket) else { return .None }
+    .Some(h.peers[i].nsp.clone())
+}
+
+/// A header of the HTTP request that opened the connection, such as `Origin` or `Cookie`.
+pub fn Hub.header(h: Hub, socket: Socket, name: str) -> Option<str> {
+    let .Some(i) = h.find(socket) else { return .None }
+    let .Some(lines) = h.engine.headers(h.peers[i].session) else { return .None }
+    for line in std.text.split_views(lines, "\r\n") {
+        let colon = line.find(":") catch { std.NotFound {} => continue }
+        if std.text.eq_ignore_ascii_case(line[0..colon], name) { return .Some(line[colon + 1..line.len()].trim().clone()) }
+    }
+    .None
+}
+
+/// A query parameter of the request that opened the connection (`query` in the client's options).
+pub fn Hub.query(h: Hub, socket: Socket, key: str) -> Option<str> {
+    let .Some(i) = h.find(socket) else { return .None }
+    let .Some(query) = h.engine.query(h.peers[i].session) else { return .None }
+    engine.query_param(query, key)
+}
+
+priv fn Hub.send_packet(mut h: Hub, session: u64, text: str, attachments: Vec<Vec<u8>>) -> bool {
+    let now = h.now
+    let ok = h.engine.send(session, .Text { text: text.clone() }, now)
+    for bytes in attachments {
+        ok = h.engine.send(session, .Binary { bytes: bytes.clone() }, now)
+    }
+    ok
+}
+
+/// Lets a client into the namespace it asked for. Returns `false` when it has left already.
+pub fn Hub.accept(mut h: Hub, socket: Socket) -> bool needs { std.sys.Random } fails { std.os.Errno } {
+    let .Some(i) = h.find(socket) else { return false }
+    if h.peers[i].accepted { return true }
+    h.peers[i].sid = engine.random_id()?
+    h.peers[i].accepted = true
+    let nsp = h.peers[i].nsp.clone()
+    let session = h.peers[i].session
+    let auth = std.json.Value.parse("{\"sid\":\"${h.peers[i].sid}\"}") ?? std.json.Value.Null
+    h.enter(i, socket, nsp.clone())
+    h.send_packet(session, Packet.Connect { nsp, auth: .Some(move auth) }.encode(), [])
+}
+
+/// Keeps a client out. Its `connect_error` handler gets an error with this message.
+pub fn Hub.refuse(mut h: Hub, socket: Socket, message: str) {
+    let .Some(i) = h.find(socket) else { return }
+    if h.peers[i].accepted { return }
+    let nsp = h.peers[i].nsp.clone()
+    let session = h.peers[i].session
+    let error = std.json.Value.parse("{\"message\":${std.json.encode(message.clone())}}") ?? std.json.Value.Null
+    h.forget(i, socket)
+    let _ = h.send_packet(session, Packet.ConnectError { nsp, error: move error }.encode(), [])
+}
+
+/// Emits an event to one client. Returns `false` when it is not connected.
+pub fn Hub.emit(mut h: Hub, socket: Socket, name: str, args: Args) -> bool {
+    let .Some(i) = h.joined(socket) else { return false }
+    let text = encode_event(h.peers[i].nsp, .None, name, args)
+    let session = h.peers[i].session
+    h.send_packet(session, text, args.attachments)
+}
+
+/// Emits an event and asks for an answer, which arrives as [[Incoming.Ack]] with the id this
+/// returns. A client that never answers produces nothing: keep your own deadline.
+pub fn Hub.emit_ack(mut h: Hub, socket: Socket, name: str, args: Args) -> Option<u64> {
+    let .Some(i) = h.joined(socket) else { return .None }
+    let id = h.peers[i].next_ack
+    h.peers[i].next_ack = id + 1
+    h.peers[i].acks.push(id)
+    let text = encode_event(h.peers[i].nsp, .Some(id), name, args)
+    let session = h.peers[i].session
+    if h.send_packet(session, text, args.attachments) { .Some(id) } else { .None }
+}
+
+/// Answers an event that came with an `ack` id.
+pub fn Hub.reply(mut h: Hub, socket: Socket, ack: u64, args: Args) -> bool {
+    let .Some(i) = h.joined(socket) else { return false }
+    let text = encode_ack(h.peers[i].nsp, ack, args)
+    let session = h.peers[i].session
+    h.send_packet(session, text, args.attachments)
+}
+
+/// Emits an event to many clients. Returns how many it was sent to.
+pub fn Hub.broadcast(mut h: Hub, to: To, name: str, args: Args) -> u64 {
+    let key = room_key(to.nsp, to.room)
+    let members = h.rooms.lookup_str(key) ?? []
+    if members.is_empty() { return 0 }
+    let text = encode_event(to.nsp, .None, name, args)
+    let sent = 0u64
+    for socket in members {
+        if to.except == .Some(socket) { continue }
+        let .Some(i) = h.joined(socket) else { continue }
+        let session = h.peers[i].session
+        if h.send_packet(session, text, args.attachments) { sent += 1 }
+    }
+    sent
+}
+
+priv fn room_key(nsp: str, room: Option<str>) -> str {
+    if room is .Some(r) { "$nsp,$r" } else { nsp.clone() }
+}
+
+priv fn Hub.enter(mut h: Hub, i: u64, socket: Socket, move key: str) {
+    if h.peers[i].rooms.contains(key) { return }
+    h.peers[i].rooms.push(key.clone())
+    h.rooms.push_entry(move key, socket)
+}
+
+priv fn Hub.exit(mut h: Hub, socket: Socket, key: str) {
+    let .Some(members) = h.rooms.remove(key) else { return }
+    members.retain(|x| x != socket)
+    if !members.is_empty() { h.rooms.insert(key.clone(), move members) }
+}
+
+/// Adds a client to a room of its namespace. Rooms exist while somebody is in them.
+pub fn Hub.join(mut h: Hub, socket: Socket, room: str) -> bool {
+    let .Some(i) = h.joined(socket) else { return false }
+    let key = room_key(h.peers[i].nsp, .Some(room.clone()))
+    h.enter(i, socket, move key)
+    true
+}
+
+pub fn Hub.leave(mut h: Hub, socket: Socket, room: str) -> bool {
+    let .Some(i) = h.joined(socket) else { return false }
+    let key = room_key(h.peers[i].nsp, .Some(room.clone()))
+    let at = h.peers[i].rooms.index_of(key) catch { std.NotFound {} => return false }
+    let _ = h.peers[i].rooms.try_remove(at)
+    h.exit(socket, key)
+    true
+}
+
+/// The clients in a room, or in the whole namespace. Ignores `to.except`.
+pub fn Hub.members(h: Hub, to: To) -> Vec<Socket> { h.rooms.lookup_str(room_key(to.nsp, to.room)) ?? [] }
+
+/// Removes a client from its namespace. The connection stays open for its other namespaces.
+pub fn Hub.disconnect(mut h: Hub, socket: Socket) {
+    let .Some(i) = h.joined(socket) else { return }
+    let nsp = h.peers[i].nsp.clone()
+    let session = h.peers[i].session
+    let _ = h.send_packet(session, Packet.Disconnect { nsp }.encode(), [])
+    h.drop_socket(socket, .ServerDisconnect)
+}
+
+/// Closes the connection under `socket`, with every namespace it carries.
+pub fn Hub.close(mut h: Hub, socket: Socket) {
+    let .Some(i) = h.find(socket) else { return }
+    let session = h.peers[i].session
+    let now = h.now
+    h.engine.close(session, .ServerDisconnect, now)
+}
+
+/// Frees the place of a socket and takes it out of its session and rooms.
+priv fn Hub.forget(mut h: Hub, i: u64, socket: Socket) {
+    let gen = h.peers[i].gen
+    let old = std.mem.replace(mut h.peers[i], Peer { gen: gen + 1 })
+    h.free.push(i)
+    for key in old.rooms { h.exit(socket, key) }
+    h.sessions[old.session & 0xffff_ffff].sockets.retain(|x| x != socket)
+}
+
+priv fn Hub.drop_socket(mut h: Hub, socket: Socket, reason: engine.Reason) {
+    let .Some(i) = h.find(socket) else { return }
+    let nsp = h.peers[i].nsp.clone()
+    let accepted = h.peers[i].accepted
+    h.forget(i, socket)
+    if accepted { h.incoming.push(.Disconnect { socket, nsp, reason }) }
+}
+
+/// Runs the timers and sets the time that everything after this call uses.
+pub fn Hub.tick(mut h: Hub, now: u64) {
+    h.now = now
+    h.engine.tick(now)
+    let expired = 0u64
+    while expired < h.waiting.len() && h.waiting[expired].0 <= now {
+        let session = h.waiting[expired].1
+        let s = session & 0xffff_ffff
+        if h.sessions[s].id == session && h.sessions[s].sockets.is_empty() {
+            h.engine.close(session, .ServerDisconnect, now)
+        }
+        expired += 1
+    }
+    if expired > 0 { h.waiting.drop_front(expired) }
+}
+
+/// When [[Hub.tick]] next has something to do.
+pub fn Hub.deadline(h: Hub) -> u64 {
+    let engine_due = h.engine.deadline()
+    if !h.waiting.is_empty() && h.waiting[0].0 < engine_due { h.waiting[0].0 } else { engine_due }
+}
+
+/// The next thing a client did, or `None` when there is nothing new.
+pub fn Hub.next(mut h: Hub) -> Option<Incoming> {
+    loop {
+        if !h.incoming.is_empty() { return h.incoming.try_remove(0) }
+        if h.events.is_empty() {
+            h.events = h.engine.take_events()
+            h.events.reverse()
+        }
+        let .Some(event) = h.events.try_pop() else { return .None }
+        h.handle(move event)
+    }
+}
+
+priv fn Hub.handle(mut h: Hub, move event: engine.Event) {
+    match move event {
+        .Opened { session } => {
+            let s = session & 0xffff_ffff
+            let fresh = Session { id: session, decoder: Decoder.new(h.max_attachments) }
+            if s < h.sessions.len() { h.sessions[s] = move fresh } else { h.sessions.push(move fresh) }
+            h.waiting.push((h.now + h.connect_timeout_ns, session))
+        }
+        .Closed { session, reason } => {
+            let sockets = h.sessions[session & 0xffff_ffff].sockets.clone()
+            for socket in sockets { h.drop_socket(socket, reason) }
+        }
+        .Message { session, message } => {
+            let s = session & 0xffff_ffff
+            if h.sessions[s].broken { return }
+            let decoded = try {
+                match move message {
+                    .Text { text } => h.sessions[s].decoder.text(text)?
+                    .Binary { bytes } => h.sessions[s].decoder.binary(move bytes)?
+                }
+            }
+            match move decoded {
+                .Ok(packet) => if move packet is .Some(p) { h.packet(session, move p) }
+                .Err(_) => h.reject(session)
+            }
+        }
+    }
+}
+
+priv fn Hub.lookup(h: Hub, session: u64, nsp: str) -> Option<Socket> {
+    for socket in h.sessions[session & 0xffff_ffff].sockets {
+        if h.find(socket) is .Some(i) && h.peers[i].nsp == nsp { return .Some(socket) }
+    }
+    .None
+}
+
+/// Closes a session that broke the protocol, and ignores the rest of what it sent.
+priv fn Hub.reject(mut h: Hub, session: u64) {
+    h.sessions[session & 0xffff_ffff].broken = true
+    let now = h.now
+    h.engine.close(session, .ParseError, now)
+}
+
+priv fn Hub.packet(mut h: Hub, session: u64, move p: Packet) {
+    let s = session & 0xffff_ffff
+    match move p {
+        .Connect { nsp, auth } => {
+            if h.lookup(session, nsp) is .Some(_) {
+                h.reject(session)
+                return
+            }
+            let i = h.free.try_pop() ?? h.peers.len()
+            if i == h.peers.len() { h.peers.push(Peer {}) }
+            let socket = Socket { id: (h.peers[i].gen << 32) | i }
+            h.peers[i].live = true
+            h.peers[i].session = session
+            h.peers[i].nsp = nsp.clone()
+            h.sessions[s].greeted = true
+            h.sessions[s].sockets.push(socket)
+            let auth = (move auth) ?? std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+            h.incoming.push(.Connect { socket, nsp, auth: move auth })
+        }
+        .Event { nsp, id, name, args } => {
+            let .Some(socket) = h.member(session, nsp) else { return }
+            h.incoming.push(.Event { socket, name, args: move args, ack: id })
+        }
+        .Ack { nsp, id, args } => {
+            let .Some(socket) = h.member(session, nsp) else { return }
+            let .Some(i) = h.find(socket) else { return }
+            // An id that is not waiting was answered before, or never sent.
+            let at = h.peers[i].acks.index_of(id) catch { std.NotFound {} => return }
+            let _ = h.peers[i].acks.swap_remove(at) ?? 0
+            h.incoming.push(.Ack { socket, id, args: move args })
+        }
+        .Disconnect { nsp } => {
+            if h.member(session, nsp) is .Some(socket) { h.drop_socket(socket, .ClientDisconnect) }
+        }
+        .ConnectError { .. } => h.reject(session)
+    }
+}
+
+/// The accepted socket of `session` in `nsp`. A client that never joined anything is cut off; a
+/// packet that crossed with a disconnect is dropped.
+priv fn Hub.member(mut h: Hub, session: u64, nsp: str) -> Option<Socket> {
+    if !h.sessions[session & 0xffff_ffff].greeted {
+        h.reject(session)
+        return .None
+    }
+    let .Some(socket) = h.lookup(session, nsp) else { return .None }
+    if h.is_connected(socket) { .Some(socket) } else { .None }
+}

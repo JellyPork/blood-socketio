@@ -1,0 +1,569 @@
+namespace socketio
+
+priv const LISTENER: std.sys.Token = std.sys.Token { raw: 0 }
+priv const MS: u64 = 1_000_000
+priv const READ_CHUNK: u64 = 65_536
+/// How long a closing connection may take to send its last bytes and hang up.
+priv const LINGER_MS: u64 = 2_000
+
+pub struct Options {
+    /// Where the Socket.IO endpoint lives (`path` in the JavaScript library).
+    pub path: str = "/socket.io/",
+    /// Origins whose pages may use HTTP long polling from another site; `"*"` allows any. Browsers
+    /// do not apply this to WebSocket: to restrict that, check `io.header(socket, "origin")` before
+    /// accepting.
+    pub cors_origins: Vec<str> = [],
+    /// Deliver requests for other paths as [[Incoming.Http]] instead of answering `404`.
+    pub http: bool = false,
+    /// Heartbeat and size limits.
+    pub engine: engine.Config = engine.Config {},
+    /// How long a connection may exist without joining a namespace.
+    pub connect_timeout_ms: u64 = 45_000,
+    /// Most binary attachments in one packet from a client.
+    pub max_attachments: u64 = 10,
+    /// Open connections, after which new ones wait in the system's queue.
+    pub max_connections: u64 = 10_000,
+    /// How long an HTTP connection may stay idle, or take to send one request.
+    pub idle_timeout_ms: u64 = 60_000,
+}
+
+@derive(Copy, std.Eq)
+priv enum Phase {
+    Free,
+    /// Reading a request.
+    Http,
+    /// A request is waiting for its answer.
+    Waiting,
+    WebSocket,
+    /// Sending what is left; then the connection closes. Input is discarded.
+    Closing,
+}
+
+priv struct Conn {
+    priv gen: u64 = 1,
+    priv phase: Phase = .Free,
+    priv rx: std.bytes.Bytes,
+    priv scanned: u64 = 0,
+    priv tx: std.bytes.Bytes,
+    priv sent: u64 = 0,
+    priv want_write: bool = false,
+    priv flushing: bool = false,
+    priv hung_up: bool = false,
+    priv keep_alive: bool = true,
+    /// The `Sec-WebSocket-Key` of the upgrade request that is waiting.
+    priv ws_key: str = "",
+    /// Header lines for the answer to the waiting request.
+    priv cors: str = "",
+    /// `0` for none.
+    priv deadline: u64 = 0,
+    /// The fragments so far of a WebSocket message.
+    priv partial: Vec<u8> = [],
+    priv partial_opcode: u8 = 0,
+}
+
+/// A Socket.IO server on one TCP listener, run by whoever calls [[Server.next]]. Everything
+/// happens on that thread: while a handler runs, no client is served.
+pub linear struct Server {
+    /// Emits, rooms and everything else about clients.
+    pub io: Hub,
+    priv options: Options,
+    priv listener: std.os.Fd,
+    priv listening: bool,
+    priv poller: std.sys.Poller,
+    priv fds: Vec<Option<std.os.Fd>>,
+    priv conns: Vec<Conn> = [],
+    priv free: Vec<u64> = [],
+    priv open: u64 = 0,
+    priv to_flush: Vec<u64> = [],
+    /// Connections that were answered with their next request already received.
+    priv to_parse: Vec<u64> = [],
+    priv requests: Vec<HttpRequest> = [],
+    priv sweep_at: u64 = 0,
+    priv date: http.DateCache,
+}
+
+/// Listens on `addr`. Port `0` picks a free one: see [[Server.port]].
+pub fn Server.bind(addr: std.sys.SocketAddr, move options: Options = Options {}) -> Server
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), LISTENER, std.sys.Interest.of(.Readable))?
+    let io = Hub.new(options.engine, options.max_attachments, options.connect_timeout_ms)
+    Server {
+        io: move io,
+        options: move options,
+        listener: move listener,
+        listening: true,
+        poller: move poller,
+        fds: Vec.new_linear<Option<std.os.Fd>>(),
+        date: http.DateCache.new(),
+    }
+}
+
+pub fn Server.port(s: Server) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.local_port(s.listener)?
+}
+
+/// Closes the listener and every connection at once, without telling the clients.
+pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let Server { listener, poller, fds, .. } = move s
+    Vec.drain_with(move fds) { move slot => if move slot is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+    std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+/// Serves clients until one of them does something, and returns that. `None` means `timeout_ms`
+/// passed first; without a timeout it waits as long as it takes. What you emit is sent during the
+/// next call, so keep calling.
+pub fn Server.next(mut s: Server, timeout_ms: Option<u64> = .None) -> Option<Incoming>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError }
+{
+    let until: Option<u64> = if timeout_ms is .Some(ms) { .Some(std.sys.Clock.now() + ms * MS) } else { .None }
+    loop {
+        if s.requests.try_remove(0) is .Some(request) { return .Some(.Http { request: request.clone() }) }
+        if s.io.next() is .Some(incoming) { return .Some(incoming.clone()) }
+        if !s.turn(until)? { return .None }
+    }
+}
+
+/// One round of network work: sends what is pending, waits until something happens or a timer is
+/// due, and reads. [[Server.next]] calls it; use it yourself only to speak Engine.IO without
+/// Socket.IO, through `io.engine`. Returns `false` when `until`, on `std.sys.Clock.now`'s scale,
+/// had already passed.
+pub fn Server.turn(mut s: Server, until: Option<u64>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError }
+{
+    s.apply()?
+    // Sending can uncover a request that had already arrived.
+    if s.io.engine.has_events() || !s.requests.is_empty() { return true }
+    let now = std.sys.Clock.now()
+    if until is .Some(at) && now >= at { return false }
+    let wake = s.io.deadline()
+    if until is .Some(at) && at < wake { wake = at }
+    if (s.open > 0 || !s.listening) && s.sweep_at < wake { wake = s.sweep_at }
+    let wait: Option<u64> = if wake == 0xffff_ffff_ffff_ffff { .None } else { .Some(if wake > now { wake - now } else { 0 }) }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut s.poller, mut events, wait)?
+
+    let now = std.sys.Clock.now()
+    s.io.now = now
+    for e in events {
+        if e.token.raw == LISTENER.raw {
+            s.accept_new(now)
+            continue
+        }
+        let .Some(i) = s.index(e.token.raw) else { continue }
+        if e.writable && s.conns[i].want_write { s.flush(i) }
+        if s.index(e.token.raw) is .None { continue }
+        if e.readable || e.hangup || e.error { s.read(i)? }
+    }
+    // After reading, so that a pong that was waiting in a buffer counts.
+    s.io.tick(now)
+    if now >= s.sweep_at { s.sweep(now) }
+    true
+}
+
+/// Answers a request delivered as [[Incoming.Http]]. Returns `false` when its client has gone.
+pub fn Server.respond(mut s: Server, id: u64, status: u16, content_type: str, body: [u8]) -> bool needs { std.sys.Clock } {
+    let .Some(i) = s.index(id) else { return false }
+    if !(s.conns[i].phase is .Waiting) { return false }
+    s.answer(i, status, content_type, "", body)
+    true
+}
+
+priv fn Server.index(s: Server, id: u64) -> Option<u64> {
+    let i = id & 0xffff_ffff
+    if i < s.conns.len() && s.conns[i].gen == id >> 32 && !(s.conns[i].phase is .Free) { .Some(i) } else { .None }
+}
+
+priv fn Server.id(s: Server, i: u64) -> u64 { (s.conns[i].gen << 32) | i }
+
+/// Carries out what the engine asked for, and flushes.
+priv fn Server.apply(mut s: Server)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError }
+{
+    loop {
+        for id in std.mem.replace(mut s.to_parse, []) {
+            if s.index(id) is .Some(i) { s.parse(i)? }
+        }
+        let actions = s.io.engine.take_actions()
+        if actions.is_empty() && s.to_parse.is_empty() { break }
+        for action in move actions {
+            match move action {
+                .Respond { conn, status, body } => {
+                    let .Some(i) = s.index(conn) else { continue }
+                    if !(s.conns[i].phase is .Waiting) { continue }
+                    let content_type = if status == 200 { "text/plain; charset=UTF-8" } else { "application/json" }
+                    s.answer(i, status, content_type, "Cache-Control: no-store\r\n", body.view_of())
+                }
+                .Accept { conn } => {
+                    let .Some(i) = s.index(conn) else { continue }
+                    if !(s.conns[i].phase is .Waiting) { continue }
+                    let key = std.mem.replace(mut s.conns[i].ws_key, "")
+                    let date = s.date.header(std.sys.Clock.wall())
+                    let _ = http.write_websocket_upgrade(mut s.conns[i].tx, key, "", date)
+                    s.conns[i].phase = .WebSocket
+                    s.conns[i].deadline = 0
+                    s.mark(i)
+                    // Frames that came right behind the request.
+                    s.read_frames(i)
+                }
+                .Send { conn, message } => {
+                    let .Some(i) = s.index(conn) else { continue }
+                    if !(s.conns[i].phase is .WebSocket) { continue }
+                    match message {
+                        .Text { text } => http.ws_encode_frame_into(mut s.conns[i].tx, true, http.WS_OPCODE_TEXT, text, .None)
+                        .Binary { bytes } => http.ws_encode_frame_into(mut s.conns[i].tx, true, http.WS_OPCODE_BINARY, bytes.view_of(), .None)
+                    }
+                    s.mark(i)
+                }
+                .Close { conn } => {
+                    let .Some(i) = s.index(conn) else { continue }
+                    if s.conns[i].phase is .WebSocket { s.close_websocket(i, 1000) }
+                }
+            }
+        }
+        s.flush_marked()
+    }
+    s.flush_marked()
+}
+
+priv fn Server.mark(mut s: Server, i: u64) {
+    if s.conns[i].flushing { return }
+    s.conns[i].flushing = true
+    let id = s.id(i)
+    s.to_flush.push(id)
+}
+
+priv fn Server.flush_marked(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let ids = std.mem.replace(mut s.to_flush, [])
+    for id in ids {
+        if s.index(id) is .Some(i) {
+            s.conns[i].flushing = false
+            s.flush(i)
+        }
+    }
+}
+
+/// Writes an answer to the request waiting on connection `i`.
+priv fn Server.answer(mut s: Server, i: u64, status: u16, content_type: str, headers: str, body: [u8]) needs { std.sys.Clock } {
+    let date = s.date.header(std.sys.Clock.wall())
+    let cors = std.mem.replace(mut s.conns[i].cors, "")
+    let keep_alive = s.conns[i].keep_alive
+    let w = http.begin_response(mut s.conns[i].tx, status, date)
+    let _ = w.header(mut s.conns[i].tx, "Content-Type", content_type)
+    if !keep_alive { let _ = w.header(mut s.conns[i].tx, "Connection", "close") }
+    w.header_lines(mut s.conns[i].tx, cors)
+    w.header_lines(mut s.conns[i].tx, headers)
+    let b = w.begin_body_sized(mut s.conns[i].tx, body.len())
+    s.conns[i].tx.push_bytes(body)
+    b.finish(mut s.conns[i].tx)
+    if keep_alive {
+        s.conns[i].phase = .Http
+        s.conns[i].deadline = std.sys.Clock.now() + s.options.idle_timeout_ms * MS
+        if !s.conns[i].rx.is_empty() {
+            let id = s.id(i)
+            s.to_parse.push(id)
+        }
+    } else {
+        s.start_closing(i)
+    }
+    s.mark(i)
+}
+
+priv fn Server.start_closing(mut s: Server, i: u64) needs { std.sys.Clock } {
+    s.conns[i].phase = .Closing
+    s.conns[i].deadline = std.sys.Clock.now() + LINGER_MS * MS
+    s.conns[i].rx.clear()
+    s.conns[i].partial = []
+}
+
+priv fn Server.close_websocket(mut s: Server, i: u64, code: u16) needs { std.sys.Clock } {
+    let payload: [u8; 2] = [(code >> 8).to_u8(), (code & 0xff).to_u8()]
+    http.ws_encode_frame_into(mut s.conns[i].tx, true, http.WS_OPCODE_CLOSE, payload, .None)
+    s.start_closing(i)
+    s.mark(i)
+}
+
+/// Ends a WebSocket because of what its peer did.
+priv fn Server.end_websocket(mut s: Server, i: u64, code: u16, reason: engine.Reason) needs { std.sys.Clock } {
+    let id = s.id(i)
+    let now = s.io.now
+    s.io.engine.conn_closed(id, reason, now)
+    s.close_websocket(i, code)
+}
+
+/// Closes the descriptor of connection `i` and frees its place.
+priv fn Server.drop_conn(mut s: Server, i: u64, reason: engine.Reason) needs { std.sys.Net, std.sys.Poll } {
+    let id = s.id(i)
+    let gen = s.conns[i].gen
+    let old = std.mem.replace(mut s.fds[i], .None)
+    if move old is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut s.poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+    s.conns[i] = Conn { gen: gen + 1, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+    s.free.push(i)
+    s.open -= 1
+    let now = s.io.now
+    s.io.engine.conn_closed(id, reason, now)
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true
+        .Other { code } => code == std.os.EAGAIN || code == std.os.EINTR
+        _ => false
+    }
+}
+
+priv fn Server.flush(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    while s.conns[i].sent < s.conns[i].tx.len() {
+        let from = s.conns[i].sent
+        let result = if s.fds[i] is .Some(fd) { try std.sys.Net.send_from(fd, s.conns[i].tx, from) } else { return }
+        match result {
+            .Ok(n) => {
+                if n == 0 { break }
+                s.conns[i].sent += n
+            }
+            .Err(e) => {
+                if would_block(e) { break }
+                s.drop_conn(i, .TransportError)
+                return
+            }
+        }
+    }
+    let left = s.conns[i].tx.len() - s.conns[i].sent
+    if left > s.options.engine.max_queued {
+        s.drop_conn(i, .TransportError)
+        return
+    }
+    if left == 0 {
+        s.conns[i].tx = std.bytes.Bytes.new()
+        s.conns[i].sent = 0
+        if s.conns[i].phase is .Closing && !s.conns[i].hung_up {
+            s.conns[i].hung_up = true
+            if s.fds[i] is .Some(fd) { let _ = try std.sys.Net.shutdown_write(fd) }
+        }
+    } else if s.conns[i].sent > READ_CHUNK {
+        let sent = s.conns[i].sent
+        s.conns[i].tx.consume(sent)
+        s.conns[i].sent = 0
+    }
+    if s.conns[i].want_write != (left > 0) {
+        s.conns[i].want_write = left > 0
+        let interest = std.sys.Interest.of(.Readable)
+        if left > 0 { interest = interest.with(.Writable) }
+        let token = std.sys.Token { raw: s.id(i) }
+        if s.fds[i] is .Some(fd) { let _ = try std.sys.Poll.modify_fd(mut s.poller, fd.borrow(), token, interest) }
+    }
+}
+
+priv fn Server.accept_new(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0..256 {
+        if s.open >= s.options.max_connections {
+            s.pause_listener(now)
+            return
+        }
+        let fd = match try std.sys.Net.accept_nonblocking(s.listener) {
+            .Ok(fd) => move fd
+            .Err(e) => {
+                // Anything else is a connection that failed on its own, or no descriptors left:
+                // either way, try again shortly.
+                if !would_block(e) { s.pause_listener(now) }
+                return
+            }
+        }
+        let i = s.free.try_pop() ?? s.conns.len()
+        if i == s.conns.len() {
+            s.conns.push(Conn { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() })
+            s.fds.push_linear(.None)
+        }
+        let token = std.sys.Token { raw: s.id(i) }
+        s.open += 1
+        s.conns[i].phase = .Http
+        s.conns[i].deadline = now + s.options.idle_timeout_ms * MS
+        let registered = (try std.sys.Poll.register_fd(mut s.poller, fd.borrow(), token, std.sys.Interest.of(.Readable))) is .Ok(_)
+        let old = std.mem.replace(mut s.fds[i], .Some(move fd))
+        if move old is .Some(stale) { std.sys.Net.close_quiet(move stale) }
+        if !registered { s.drop_conn(i, .TransportError) }
+    }
+}
+
+/// Stops accepting until the next sweep.
+priv fn Server.pause_listener(mut s: Server, now: u64) needs { std.sys.Poll } {
+    if !s.listening { return }
+    let _ = try std.sys.Poll.deregister_fd(mut s.poller, s.listener.borrow())
+    s.listening = false
+    if s.sweep_at < now { s.sweep_at = now + 1000 * MS }
+}
+
+/// Closes connections past their deadline, once a second.
+priv fn Server.sweep(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    s.sweep_at = now + 1000 * MS
+    for i in 0..s.conns.len() {
+        if s.conns[i].deadline != 0 && now >= s.conns[i].deadline { s.drop_conn(i, .TransportClose) }
+    }
+    if !s.listening && s.open < s.options.max_connections {
+        s.listening = (try std.sys.Poll.register_fd(mut s.poller, s.listener.borrow(), LISTENER, std.sys.Interest.of(.Readable))) is .Ok(_)
+    }
+}
+
+priv fn Server.read(mut s: Server, i: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError }
+{
+    let result = if s.fds[i] is .Some(fd) { try std.sys.Net.recv_upto(fd, mut s.conns[i].rx, READ_CHUNK) } else { return }
+    match result {
+        .Ok(n) => if n == 0 { s.drop_conn(i, .TransportClose); return }
+        .Err(e) => {
+            if !would_block(e) { s.drop_conn(i, .TransportError) }
+            return
+        }
+    }
+    match s.conns[i].phase {
+        .Http => s.parse(i)?
+        .WebSocket => s.read_frames(i)
+        .Closing => s.conns[i].rx.clear()
+        // A client that keeps sending while it waits for an answer.
+        .Waiting => if s.conns[i].rx.len() > READ_CHUNK + s.options.engine.max_payload { s.drop_conn(i, .TransportError) }
+        .Free => {}
+    }
+}
+
+priv fn Server.header_text(s: Server, i: u64, head: http.RequestHead, name: str) -> Option<str> {
+    let rx = s.conns[i].rx.view_of()
+    let span = http.header(rx, head, name) catch { std.NotFound {} => return .None }
+    let off = span.off.to_u64()
+    let text = http.text(rx, off, off + span.len.to_u64()) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+/// Handles the request at the front of the input, once it is complete.
+priv fn Server.parse(mut s: Server, i: u64) needs { std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    if !(s.conns[i].phase is .Http) || s.conns[i].rx.is_empty() { return }
+    let scanned = s.conns[i].scanned
+    let parsed = http.next_request_with_limits(s.conns[i].rx.view_of(), mut scanned, http.ConnLimits { max_body: s.options.engine.max_payload })
+    s.conns[i].scanned = scanned
+    let req = match parsed {
+        .More => return
+        .Refused { status, .. } => {
+            s.conns[i].phase = .Waiting
+            s.conns[i].keep_alive = false
+            s.answer(i, status, "text/plain", "", b"")
+            return
+        }
+        .Whole { req } => req
+    }
+    let head = req.head
+    let rx = s.conns[i].rx.view_of()
+    let path = http.path(rx, head)
+    let query = http.query_text(rx, head)
+    let headers = std.bytes.to_str(rx[head.headers.off.to_u64()..head.headers.off.to_u64() + head.headers.len.to_u64()]) ?? ""
+    let body = rx[req.body.off.to_u64()..req.body.off.to_u64() + req.body.len.to_u64()].to_vec()
+    let origin = s.header_text(i, head, "Origin")
+    let key = s.header_text(i, head, "Sec-WebSocket-Key") ?? ""
+    let upgrade = head.method is .Get
+        && std.text.eq_ignore_ascii_case(head.upgrade_protocol(rx) ?? "", "websocket")
+        && s.header_text(i, head, "Sec-WebSocket-Version") == .Some("13")
+        && http.websocket_accept_key(key).len() > 0
+    let asked = s.header_text(i, head, "Access-Control-Request-Headers") ?? ""
+
+    s.conns[i].rx.consume(req.wire_len())
+    s.conns[i].scanned = 0
+    s.conns[i].phase = .Waiting
+    s.conns[i].deadline = 0
+    // Without a body to send, an answer to HEAD would confuse the next one.
+    s.conns[i].keep_alive = head.keep_alive && !head.upgrade && !(head.method is .Head)
+    let id = s.id(i)
+    if !s.is_endpoint(path) {
+        if s.options.http {
+            s.requests.push(HttpRequest { id, method: head.method, path, query, headers, body: move body })
+        } else {
+            s.answer(i, 404, "text/plain", "", b"Not Found")
+        }
+        return
+    }
+    if origin is .Some(from) { s.conns[i].cors = s.cors_headers(from) }
+    if head.method is .Options {
+        let allow = "Access-Control-Allow-Methods: GET,POST\r\n"
+        if asked.len() > 0 { allow.push("Access-Control-Allow-Headers: $asked\r\n") }
+        s.answer(i, 200, "text/plain", allow, b"")
+        return
+    }
+    if upgrade { s.conns[i].ws_key = move key }
+    let now = s.io.now
+    try { s.io.engine.request(id, engine.Request { method: head.method, query, headers, body: move body, upgrade }, now)? } catch {
+        e => fail std.sys.io_of(e.code, "random")
+    }
+}
+
+/// `path` with or without its last slash.
+priv fn Server.is_endpoint(s: Server, path: str) -> bool {
+    path == s.options.path || (s.options.path.ends_with("/") && path == s.options.path[0..s.options.path.len() - 1])
+}
+
+priv fn Server.cors_headers(s: Server, origin: str) -> str {
+    for allowed in s.options.cors_origins {
+        if allowed == "*" { return "Access-Control-Allow-Origin: *\r\n" }
+        if allowed == origin { return "Access-Control-Allow-Origin: $origin\r\nVary: Origin\r\n" }
+    }
+    ""
+}
+
+/// Handles the WebSocket frames received so far.
+priv fn Server.read_frames(mut s: Server, i: u64) needs { std.sys.Clock } {
+    let used = 0u64
+    let id = s.id(i)
+    let now = s.io.now
+    let max = s.options.engine.max_payload
+    while s.conns[i].phase is .WebSocket {
+        let rx = s.conns[i].rx.view_of()
+        match http.ws_decode_frame(rx[used..rx.len()], max) {
+            .Incomplete => break
+            .TooLarge { .. } => s.end_websocket(i, 1009, .TransportError)
+            .Malformed => s.end_websocket(i, 1002, .TransportError)
+            .Frame { frame, consumed } => {
+                used += consumed
+                let http.WsFrame { fin, opcode, payload, masked } = move frame
+                if !masked {
+                    s.end_websocket(i, 1002, .TransportError)
+                } else if opcode == http.WS_OPCODE_PING {
+                    http.ws_encode_frame_into(mut s.conns[i].tx, true, http.WS_OPCODE_PONG, payload.view_of(), .None)
+                    s.mark(i)
+                } else if opcode == http.WS_OPCODE_PONG {
+                } else if opcode == http.WS_OPCODE_CLOSE {
+                    s.end_websocket(i, 1000, .TransportClose)
+                } else {
+                    // A message is one frame, or a first frame and continuations.
+                    let first = opcode != http.WS_OPCODE_CONTINUATION
+                    if first == (s.conns[i].partial_opcode != 0) {
+                        s.end_websocket(i, 1002, .TransportError)
+                        break
+                    }
+                    if first { s.conns[i].partial_opcode = opcode }
+                    if s.conns[i].partial.len() + payload.len() > max {
+                        s.end_websocket(i, 1009, .TransportError)
+                        break
+                    }
+                    if first && fin { s.conns[i].partial = move payload } else { s.conns[i].partial.push_bytes(payload.view_of()) }
+                    if !fin { continue }
+                    let whole = std.mem.replace(mut s.conns[i].partial, [])
+                    let kind = s.conns[i].partial_opcode
+                    s.conns[i].partial_opcode = 0
+                    if kind == http.WS_OPCODE_BINARY {
+                        s.io.engine.frame(id, .Binary { bytes: move whole }, now)
+                    } else {
+                        let text = whole.into_str() catch {
+                            std.Malformed { .. } => { s.end_websocket(i, 1007, .TransportError); break }
+                        }
+                        s.io.engine.frame(id, .Text { text }, now)
+                    }
+                }
+            }
+        }
+    }
+    if s.conns[i].phase is .WebSocket { s.conns[i].rx.consume(used) }
+}

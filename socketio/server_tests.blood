@@ -1,0 +1,174 @@
+/// The server on a real loopback socket, against this package's client and against raw bytes.
+namespace socketio
+
+priv bundle Loopback = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup,
+}
+
+priv const DIAL: http.WsDialConfig = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5_000 }
+
+/// Echoes events, acknowledged or not, until a client emits `stop` or 20 seconds pass. Sends its
+/// port to `ports`, then to `log` why each client left, and `end`.
+priv fn echo_server(ports: std.sync.Channel<u16>, log: std.sync.Channel<str>, max_payload: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let options = Options { http: true, cors_origins: ["https://a.example"], engine: engine.Config { max_payload } }
+    let server = Server.bind(std.sys.SocketAddr.localhost(0), move options) catch {
+        std.sys.IoError { .. } => { let _ = ports.send(0); return }
+    }
+    let _ = ports.send(server.port() ?? 0)
+    let result = try {
+        while true {
+            let .Some(incoming) = server.next(.Some(20_000))? else { let _ = log.send("timed out"); break }
+            match incoming {
+                .Connect { socket, auth, .. } => if auth.get_view("deny") is .Some(_) { server.io.refuse(socket, "denied") } else { let _ = server.io.accept(socket) ?? false }
+                .Event { socket, name, args, ack } => {
+                    if name == "stop" { break }
+                    if name == "leave" { server.io.disconnect(socket); continue }
+                    if ack is .Some(id) { let _ = server.io.reply(socket, id, args) } else { let _ = server.io.emit(socket, name, args) }
+                }
+                .Disconnect { reason, .. } => { let _ = log.send(reason.name()) }
+                .Http { request } => { let _ = server.respond(request.id, 200, "text/plain", request.body.view_of()) }
+                .Ack { .. } => {}
+            }
+        }
+    }
+    if result is .Err(e) { let _ = log.send("$e") }
+    server.close()
+    let _ = log.send("end")
+}
+
+priv fn stop(port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ClientError } {
+    let c = Client.connect("http://127.0.0.1:$port", .{ dial: DIAL })?
+    defer c.abort()
+    c.emit("stop", Args.new())?
+}
+
+/// Sends `wire`, then reads until the server closes or `want` appears.
+priv fn exchange(port: u16, wire: [u8], want: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, wire)?
+    let got = std.bytes.Bytes.new()
+    while true {
+        if std.bytes.Bytes.into_str_lossy(got.clone()).contains(want) { break }
+        if std.sys.Net.recv_upto(fd, mut got, 65_536)? == 0 { break }
+    }
+    got.into_str_lossy()
+}
+
+test "client and server talk over a real socket" {
+    provide { Loopback, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ports = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release<u16>(move ports)
+        let log = std.sync.Channel.new<str>(64)
+        defer std.sync.Channel.release<str>(move log)
+        scope {
+            let task = fork { echo_server(ports, log, 1_000_000) }
+            defer task.join_ok()
+            let port = ports.recv()?
+            let deny = std.json.Value.parse("{\"deny\":1}")?
+            let refused = try Client.connect("http://127.0.0.1:$port", .{ dial: DIAL, auth: .Some(move deny) })
+            match move refused {
+                .Ok(c) => { c.abort(); assert false }
+                .Err(e) => assert "$e" == "refused by the server: {\"message\":\"denied\"}"
+            }
+            let c = Client.connect("http://127.0.0.1:$port/", .{ dial: DIAL, nsp: "/n" })?
+            defer c.close()
+            assert c.sid().len() == 20
+            let args = Args.text("ñ")
+            args.push_binary([0, 255])
+            c.emit("e", args)?
+            assert c.next(.Some(5_000))? == .Some(.Event { name: "e", args: args.clone(), ack: .None })
+            // Larger than one read, and than the largest frame with a 16-bit length.
+            let big = Args.text("x".repeat(300_000))
+            let id = c.emit_ack("big", big)?
+            assert c.next(.Some(5_000))? == .Some(.Ack { id, args: big.clone() })
+            assert c.next(.Some(1))? is .None
+            c.emit("leave", Args.new())?
+            assert c.next(.Some(5_000))? == .Some(.Disconnect { reason: .ServerDisconnect })
+            assert !c.is_connected()
+            assert (try c.emit("late", Args.new())) is .Err(.Closed)
+            stop(port)?
+        }
+        assert log.recv()? == "server namespace disconnect"
+        assert log.recv()? == "end"
+    }
+}
+
+/// An upgrade request and the 40 that joins `/`, then `frames`.
+priv fn websocket_wire(frames: [std.bytes.Bytes]) -> std.bytes.Bytes {
+    let w = std.bytes.of_str("GET /socket.io/?EIO=4&transport=websocket HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+    let out = std.bytes.Bytes.from_vec(move w)
+    out.push_bytes(frame(true, 1, "40").view_of())
+    for f in frames { out.push_bytes(f.view_of()) }
+    out
+}
+
+priv fn frame(fin: bool, opcode: u8, payload: [u8]) -> std.bytes.Bytes {
+    http.ws_encode_frame(fin, opcode, payload, .Some([1, 2, 3, 4]))
+}
+
+test "WebSocket framing rules hold on the wire" {
+    provide { Loopback, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ports = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release<u16>(move ports)
+        let log = std.sync.Channel.new<str>(64)
+        defer std.sync.Channel.release<str>(move log)
+        scope {
+            let task = fork { echo_server(ports, log, 1000) }
+            defer task.join_ok()
+            let port = ports.recv()?
+            // One message in three fragments, with a ping between them.
+            let split = [frame(false, 1, "42[\"a"), frame(true, 9, "p"), frame(false, 0, "b"), frame(true, 0, "\"]")]
+            let got = exchange(port, websocket_wire(split).view_of(), "42[\"ab\"]")?
+            assert got.contains("HTTP/1.1 101 ")
+            assert got.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+            assert got.contains("42[\"ab\"]")
+            let wrong: Vec<Vec<std.bytes.Bytes>> = [
+                [http.ws_encode_frame(true, 1, "42[\"a\"]", .None)],
+                [frame(true, 0, "x")],
+                [frame(false, 1, "42"), frame(true, 1, "42")],
+                [frame(false, 1, "x".repeat(600)), frame(true, 0, "x".repeat(600))],
+                [frame(true, 1, "x".repeat(1001))],
+                [frame(false, 1, [0xc3]), frame(true, 0, [0x28])],
+                [frame(true, 3, "x")],
+                [frame(true, 1, "4nonsense")],
+            ]
+            // The server ends each of these by itself; `exchange` returns only then.
+            for frames in wrong { assert !exchange(port, websocket_wire(frames.view_of()).view_of(), "never")?.contains("never") }
+            stop(port)?
+        }
+        // The fragmented one hung up; then one entry for each rule broken.
+        assert log.recv()?.starts_with("transport")
+        for _ in 0..7 { assert log.recv()? == "transport error" }
+        assert log.recv()? == "parse error"
+        assert log.recv()? == "end"
+    }
+}
+
+test "HTTP requests in one connection, broken ones, and other paths" {
+    provide { Loopback, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ports = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release<u16>(move ports)
+        let log = std.sync.Channel.new<str>(64)
+        defer std.sync.Channel.release<str>(move log)
+        scope {
+            let task = fork { echo_server(ports, log, 1_000_000) }
+            defer task.join_ok()
+            let port = ports.recv()?
+            let two = "POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\noneGET /socket.io/?EIO=4&transport=polling HTTP/1.1\r\nHost: x\r\nOrigin: https://a.example\r\nConnection: close\r\n\r\n"
+            let got = exchange(port, two, "never")?
+            assert got.contains("\r\n\r\noneHTTP/1.1 200 OK")
+            assert got.contains("Access-Control-Allow-Origin: https://a.example\r\n")
+            assert got.contains("\"pingInterval\":25000")
+            let other = exchange(port, "GET /socket.io/?EIO=4&transport=polling HTTP/1.1\r\nHost: x\r\nOrigin: https://b.example\r\nConnection: close\r\n\r\n", "never")?
+            assert !other.contains("Access-Control")
+            assert exchange(port, "nonsense\r\n\r\n", "never")?.starts_with("HTTP/1.1 400")
+            assert exchange(port, "POST /socket.io/ HTTP/1.1\r\nHost: x\r\nContent-Length: 1000001\r\n\r\n", "never")?.starts_with("HTTP/1.1 413")
+            let preflight = exchange(port, "OPTIONS /socket.io/ HTTP/1.1\r\nHost: x\r\nOrigin: https://a.example\r\nAccess-Control-Request-Headers: x-a\r\nConnection: close\r\n\r\n", "never")?
+            assert preflight.contains("Access-Control-Allow-Headers: x-a\r\n")
+            stop(port)?
+        }
+    }
+}

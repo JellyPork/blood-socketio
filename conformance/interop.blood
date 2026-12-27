@@ -1,0 +1,80 @@
+namespace socketio_conformance
+
+/// A server that exercises rooms, broadcasts, acknowledgements in both directions, binary data and
+/// both ways of ending a connection, for `interop/client.mjs`.
+fn interop_server(port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let o = options("/socket.io/")
+    o.http = true
+    let server = socketio.Server.bind(std.sys.SocketAddr.localhost(port), move o)?
+    defer server.close()
+    while true {
+        let .Some(incoming) = server.next()? else { continue }
+        match incoming {
+            .Connect { socket, nsp, auth } => {
+                if nsp == "/private" && auth.get_view("token") is .None {
+                    server.io.refuse(socket, "Not \"authorized\"")
+                } else {
+                    let _ = server.io.accept(socket)?
+                }
+            }
+            .Event { socket, name, args, ack } => {
+                let room = args.at<str>(0) ?? ""
+                if name == "join" { let _ = server.io.join(socket, room) }
+                if name == "leave" { let _ = server.io.leave(socket, room) }
+                if name == "say" {
+                    let nsp = server.io.nsp(socket) ?? "/"
+                    let _ = server.io.broadcast(.{ nsp, room: .Some(room), except: .Some(socket) }, "said", args)
+                }
+                if name == "ask" {
+                    let _ = server.io.emit_ack(socket, "question", args)
+                    continue
+                }
+                if name == "kick" { server.io.disconnect(socket); continue }
+                if name == "hangup" {
+                    let _ = server.io.emit(socket, "bye", args)
+                    server.io.close(socket)
+                    continue
+                }
+                if ack is .Some(id) { let _ = server.io.reply(socket, id, args) }
+            }
+            .Ack { socket, args, .. } => { let _ = server.io.emit(socket, "answer", args) }
+            .Http { request } => { let _ = server.respond(request.id, 200, "text/plain", "${request.path}|${request.query}") }
+            .Disconnect { nsp, reason, .. } => { let _ = server.io.broadcast(.{ nsp }, "left", socketio.Args.text(reason.name())) }
+        }
+    }
+}
+
+/// Talks to the JavaScript server in `interop/server.mjs` and checks its answers.
+fn interop_client(url: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } fails { socketio.ClientError }
+{
+    let dial = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
+    let refused = try socketio.Client.connect(url, .{ nsp: "/private", dial })
+    match move refused {
+        .Ok(c) => { c.abort(); std.sys.Stdio.eprintln("refused: NO") }
+        .Err(e) => std.sys.Stdio.eprintln("refused: $e")
+    }
+    let auth = std.json.Value.parse("{\"token\":\"t\"}") ?? std.json.Value.Null
+    let c = socketio.Client.connect(url, .{ nsp: "/private", auth: .Some(move auth), query: "color=red", headers: [("X-Test", "yes")], dial })?
+    defer c.close()
+    std.sys.Stdio.eprintln("joined: ${c.sid().len() > 0}")
+    let args = socketio.Args.text("ñandú 🦤")
+    args.push_binary([1, 2, 3])
+    args.push_json(7u64)
+    let id = c.emit_ack("echo", args)?
+    while true {
+        match c.next(.Some(3000))? {
+            .Some(.Ack { id: got, args: back }) => {
+                std.sys.Stdio.eprintln("ack: ${got == id} ${back == args}")
+                c.emit("ask-me", socketio.Args.new())?
+            }
+            .Some(.Event { name, args: given, ack }) => {
+                std.sys.Stdio.eprintln("event: $name ${given.values} ${given.attachments}")
+                if ack is .Some(n) { c.reply(n, given)? }
+                if name == "after-ping" { c.emit("kick", socketio.Args.new())? }
+            }
+            .Some(.Disconnect { reason }) => { std.sys.Stdio.eprintln("end: ${reason.name()}"); return }
+            .None => { std.sys.Stdio.eprintln("nothing for 3 s"); return }
+        }
+    }
+}

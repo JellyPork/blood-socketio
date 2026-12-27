@@ -1,0 +1,312 @@
+namespace socketio
+
+pub struct ClientOptions {
+    pub nsp: str = "/",
+    /// The endpoint's path on the server.
+    pub path: str = "/socket.io/",
+    /// Sent when joining the namespace, for the server to decide. Must be an object.
+    pub auth: Option<std.json.Value> = .None,
+    /// Extra query string of the connection request, already encoded: `room=1&v=2`.
+    pub query: str = "",
+    /// Extra headers of the connection request.
+    pub headers: Vec<(str, str)> = [],
+    /// Timeouts, size limits, and what may be dialed. As in [[http.WsDialConfig]], unencrypted
+    /// connections and private addresses are refused unless you allow them here.
+    pub dial: http.WsDialConfig = http.WsDialConfig {},
+    pub max_attachments: u64 = 10,
+}
+
+pub enum ClientError {
+    /// The server's answer to joining the namespace was no.
+    Refused { error: std.json.Value },
+    /// The connection could not be made, or broke while sending.
+    Connection { message: str },
+    /// The server sent something that is not Socket.IO.
+    Protocol { reason: str },
+    TimedOut,
+    /// This client has disconnected already.
+    Closed,
+}
+
+impl std.Show for ClientError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Refused { error } => { s.push("refused by the server: "); s.push(error.encode()) }
+            .Connection { message } => { s.push("connection: "); s.push(message) }
+            .Protocol { reason } => { s.push("protocol: "); s.push(reason) }
+            .TimedOut => s.push("timed out")
+            .Closed => s.push("disconnected")
+        }
+    }
+}
+
+/// What the server did.
+@derive(std.Eq, std.Show)
+pub enum FromServer {
+    /// When `ack` is set the server waits for [[Client.reply]] with that id.
+    Event { name: str, args: Args, ack: Option<u64> },
+    /// The answer to the event that [[Client.emit_ack]] sent with this `id`.
+    Ack { id: u64, args: Args },
+    /// The end. It arrives once, last.
+    Disconnect { reason: engine.Reason },
+}
+
+/// A connection to one namespace of a Socket.IO server, over WebSocket only. It does not
+/// reconnect by itself. Heartbeats are answered inside [[Client.next]], so call it regularly.
+pub linear struct Client {
+    priv ws: http.WsConn,
+    priv nsp: str,
+    priv sid: str = "",
+    priv decoder: Decoder,
+    priv next_ack: u64 = 0,
+    priv acks: Vec<u64> = [],
+    priv send_timeout_ns: u64,
+    /// Longest silence between two pings of a live server.
+    priv silence_ns: u64 = 0,
+    priv heard_at: u64 = 0,
+    priv closed: bool = false,
+}
+
+@derive(Copy)
+priv struct Handshake {
+    priv ping_interval_ms: u64,
+    priv ping_timeout_ms: u64,
+}
+
+priv fn read_handshake(text: str) -> Option<Handshake> {
+    let v = std.json.Value.parse(text) ?? return .None
+    let interval = v.get_view("pingInterval")?.as_u64()?
+    let timeout = v.get_view("pingTimeout")?.as_u64()?
+    // More than a day is not a heartbeat, and would overflow later.
+    if interval > 86_400_000 || timeout > 86_400_000 { return .None }
+    .Some(Handshake { ping_interval_ms: interval, ping_timeout_ms: timeout })
+}
+
+/// Turns the address a user knows into the WebSocket address of the endpoint.
+priv fn endpoint_url(url: str, o: ClientOptions) -> str {
+    let base = if url.starts_with("http") { "ws${url[4..url.len()]}" } else { url.clone() }
+    if base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let extra = if o.query.len() > 0 { "&${o.query}" } else { "" }
+    "$base${o.path}?EIO=4&transport=websocket$extra"
+}
+
+priv fn connection_error(e: http.WsConnError) -> ClientError {
+    match e {
+        .Transport(cause) => if cause is .Timeout { .. } { .TimedOut } else { .Connection { message: std.text.show(e) } }
+        .Protocol(_) => .Connection { message: std.text.show(e) }
+    }
+}
+
+/// Connects to `url` (`https://example.com`, or with `http`, `ws` or `wss`) and joins the
+/// namespace.
+pub fn Client.connect(url: str, move options: ClientOptions = ClientOptions {}) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ClientError }
+{
+    let timeout_ns = options.dial.connect_timeout_ms * MS
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let ws = http.WsConn.connect(endpoint_url(url, options), options.headers.view_of(), .None, options.dial) catch {
+        e => fail connection_error(e)
+    }
+    let c = Client {
+        ws: move ws,
+        nsp: options.nsp.clone(),
+        decoder: Decoder.new(options.max_attachments),
+        send_timeout_ns: timeout_ns,
+        heard_at: std.sys.Clock.now(),
+    }
+    errdefer c.abort()
+    c.join(options.auth, deadline)?
+    c
+}
+
+priv fn Client.join(mut c: Client, auth: Option<std.json.Value>, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError }
+{
+    let joining = false
+    while true {
+        let .Some(message) = c.receive(deadline)? else { fail ClientError.TimedOut }
+        let text = match message {
+            .Text { text } => text.clone()
+            .Binary { .. } => fail ClientError.Protocol { reason: "binary message before joining" }
+        }
+        let packet = engine.Packet.decode(text) catch { BadPacket { reason } => fail ClientError.Protocol { reason } }
+        match packet {
+            .Open { handshake } => {
+                let .Some(h) = read_handshake(handshake) else { fail ClientError.Protocol { reason: "invalid handshake" } }
+                c.silence_ns = (h.ping_interval_ms + h.ping_timeout_ms) * MS
+                let hello = Packet.Connect { nsp: c.nsp.clone(), auth: auth.clone() }.encode()
+                c.send("4$hello")?
+                joining = true
+            }
+            .Ping { data } => c.send("3$data")?
+            .Message { message } => {
+                let body = if message is .Text { text } { text.clone() } else { "" }
+                let answer = c.decoder.text(body) catch { BadPacket { reason } => fail ClientError.Protocol { reason } }
+                match move answer {
+                    .Some(p) => match move p {
+                        .Connect { nsp, auth: answer } => {
+                            if !joining || nsp != c.nsp { fail ClientError.Protocol { reason: "unexpected namespace" } }
+                            if answer is .Some(v) && v.get_view("sid") is .Some(sid) { c.sid = sid.as_str() ?? "" }
+                            return
+                        }
+                        .ConnectError { error, .. } => fail ClientError.Refused { error: move error }
+                        _ => fail ClientError.Protocol { reason: "expected an answer to joining" }
+                    }
+                    .None => fail ClientError.Protocol { reason: "expected an answer to joining" }
+                }
+            }
+            .Close => fail ClientError.Closed
+            _ => {}
+        }
+    }
+}
+
+/// The id the server knows this client by.
+pub fn Client.sid(c: Client) -> str { c.sid.clone() }
+
+pub fn Client.is_connected(c: Client) -> bool { !c.closed }
+
+/// The next WebSocket message, or `None` at `deadline`.
+priv fn Client.receive(mut c: Client, deadline: u64) -> Option<engine.Message>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError }
+{
+    while true {
+        let event = c.ws.next_event(deadline) catch {
+            e => {
+                if e is .Transport(cause) && cause is .Timeout { .. } { return .None }
+                fail connection_error(e)
+            }
+        }
+        match move event {
+            .Some(ev) => match move ev {
+                .Message(m) => return .Some(match move m {
+                    .Text(text) => engine.Message.Text { text }
+                    .Binary(bytes) => engine.Message.Binary { bytes: move bytes }
+                })
+                .Closed(_) => fail ClientError.Closed
+                _ => {}
+            }
+            .None => fail ClientError.Closed
+        }
+    }
+    .None
+}
+
+priv fn Client.send(mut c: Client, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let deadline = std.sys.Clock.now() + c.send_timeout_ns
+    c.ws.send_text(text, deadline) catch { e => fail connection_error(e) }
+}
+
+priv fn Client.send_packet(mut c: Client, text: str, args: Args)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError }
+{
+    if c.closed { fail ClientError.Closed }
+    c.send("4$text")?
+    for bytes in args.attachments {
+        let deadline = std.sys.Clock.now() + c.send_timeout_ns
+        c.ws.send_binary(bytes.view_of(), deadline) catch { e => fail connection_error(e) }
+    }
+}
+
+pub fn Client.emit(mut c: Client, name: str, args: Args)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError }
+{
+    c.send_packet(encode_event(c.nsp, .None, name, args), args)?
+}
+
+/// Emits an event and asks for an answer, which arrives as [[FromServer.Ack]] with the id this
+/// returns.
+pub fn Client.emit_ack(mut c: Client, name: str, args: Args) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError }
+{
+    let id = c.next_ack
+    c.next_ack = id + 1
+    c.send_packet(encode_event(c.nsp, .Some(id), name, args), args)?
+    c.acks.push(id)
+    id
+}
+
+/// Answers an event that came with an `ack` id.
+pub fn Client.reply(mut c: Client, ack: u64, args: Args)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError }
+{
+    c.send_packet(encode_ack(c.nsp, ack, args), args)?
+}
+
+/// Waits for the server to do something. `None` means `timeout_ms` passed first.
+pub fn Client.next(mut c: Client, timeout_ms: Option<u64> = .None) -> Option<FromServer>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError }
+{
+    if c.closed { fail ClientError.Closed }
+    let until: Option<u64> = if timeout_ms is .Some(ms) { .Some(std.sys.Clock.now() + ms * MS) } else { .None }
+    while true {
+        let dead_at = c.heard_at + c.silence_ns
+        let deadline = if until is .Some(at) && at < dead_at { at } else { dead_at }
+        let received = try { c.receive(deadline)? } catch {
+            ClientError.Closed => return .Some(c.end(.TransportClose))
+            ClientError.Connection { .. } | ClientError.TimedOut | ClientError.Protocol { .. } | ClientError.Refused { .. } => return .Some(c.end(.TransportError))
+        }
+        let .Some(message) = move received else {
+            if std.sys.Clock.now() >= dead_at { return .Some(c.end(.PingTimeout)) }
+            return .None
+        }
+        c.heard_at = std.sys.Clock.now()
+        let decoded = match move message {
+            .Binary { bytes } => try c.decoder.binary(move bytes)
+            .Text { text } => {
+                let packet = engine.Packet.decode(text) catch { BadPacket { .. } => return .Some(c.end(.ParseError)) }
+                match move packet {
+                    .Ping { data } => {
+                        let sent = try c.send("3$data")
+                        if sent is .Err(_) { return .Some(c.end(.TransportError)) }
+                        continue
+                    }
+                    .Message { message } => {
+                        let body = if message is .Text { text } { text.clone() } else { "" }
+                        try c.decoder.text(body)
+                    }
+                    .Close => return .Some(c.end(.TransportClose))
+                    _ => continue
+                }
+            }
+        }
+        let whole = match move decoded {
+            .Ok(p) => move p
+            .Err(_) => return .Some(c.end(.ParseError))
+        }
+        let .Some(packet) = move whole else { continue }
+        match move packet {
+            .Event { nsp, id, name, args } => if nsp == c.nsp { return .Some(.Event { name, args: move args, ack: id }) }
+            .Ack { nsp, id, args } => {
+                if nsp != c.nsp { continue }
+                let at = c.acks.index_of(id) catch { std.NotFound {} => continue }
+                let _ = c.acks.swap_remove(at) ?? 0
+                return .Some(.Ack { id, args: move args })
+            }
+            .Disconnect { nsp } => if nsp == c.nsp { return .Some(c.end(.ServerDisconnect)) }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn Client.end(mut c: Client, reason: engine.Reason) -> FromServer {
+    c.closed = true
+    .Disconnect { reason }
+}
+
+/// Leaves the namespace and closes the connection, waiting at most two seconds for the server.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if !c.closed {
+        let bye = Packet.Disconnect { nsp: c.nsp.clone() }.encode()
+        let _ = try c.send("4$bye")
+    }
+    let Client { ws, .. } = move c
+    ws.close(http.WsClose.normal(), LINGER_MS)
+}
+
+/// Drops the connection without a goodbye.
+pub fn Client.abort(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Client { ws, .. } = move c
+    ws.abort()
+}

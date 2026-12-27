@@ -1,0 +1,75 @@
+namespace socketio_chat
+
+priv const PORT: u16 = 3000
+
+priv const PAGE: str = r#"<!doctype html>
+<meta charset="utf-8">
+<title>Chat</title>
+<ul id="log"></ul>
+<form><input id="text" autocomplete="off" autofocus aria-label="Message"><button>Send</button></form>
+<script src="https://cdn.socket.io/4.8.4/socket.io.min.js"></script>
+<script>
+  const name = prompt("Your name?") || "anonymous";
+  const socket = io({ auth: { name } });
+  const show = (line) => {
+    const li = document.createElement("li");
+    li.textContent = line;
+    log.append(li);
+  };
+  socket.on("message", (who, text) => show(`${who}: ${text}`));
+  socket.on("joined", (who) => show(`${who} joined`));
+  socket.on("left", (who) => show(`${who} left`));
+  document.querySelector("form").onsubmit = (e) => {
+    e.preventDefault();
+    if (text.value) socket.emit("message", text.value);
+    text.value = "";
+  };
+</script>
+"#
+
+priv fn serve() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    let server = socketio.Server.bind(std.sys.SocketAddr.localhost(PORT), .{ http: true })?
+    defer server.close()
+    std.sys.Stdio.eprintln("open http://localhost:$PORT")
+    let names = Map.new<socketio.Socket, str>()
+    while true {
+        let .Some(incoming) = server.next()? else { continue }
+        match incoming {
+            .Connect { socket, nsp, auth } => {
+                let name = if auth.get_view("name") is .Some(v) { v.as_str() ?? "" } else { "" }
+                if nsp != "/" || name == "" {
+                    server.io.refuse(socket, "a name is required")
+                    continue
+                }
+                let _ = server.io.accept(socket)?
+                names.insert(socket, name.clone())
+                let _ = server.io.broadcast(.{}, "joined", socketio.Args.text(name))
+            }
+            .Event { socket, name, args, .. } => {
+                if name != "message" { continue }
+                let message = socketio.Args.text(names.lookup(socket) ?? "")
+                message.push_text(args.at<str>(0) ?? "")
+                let _ = server.io.broadcast(.{}, "message", message)
+            }
+            .Disconnect { socket, .. } => {
+                let name = names.remove(socket) ?? ""
+                let _ = server.io.broadcast(.{}, "left", socketio.Args.text(name))
+            }
+            .Http { request } => {
+                let _ = if request.path == "/" {
+                    server.respond(request.id, 200, "text/html; charset=utf-8", PAGE)
+                } else {
+                    server.respond(request.id, 404, "text/plain", "not found")
+                }
+            }
+            .Ack { .. } => {}
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    try { serve()?; 0 } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("chat: ${kind.message()}"); 1 }
+        std.os.Errno { code } => { std.sys.Stdio.eprintln("chat: no random numbers, error $code"); 1 }
+    }
+}

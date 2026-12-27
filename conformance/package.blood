@@ -1,0 +1,11 @@
+/// The servers that the official Engine.IO and Socket.IO test suites run against.
+Package {
+    name: "socketio-conformance"
+    version: "0.1.0"
+    entry: "socketio_conformance.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "socketio", source: .Path { path: "../socketio" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}

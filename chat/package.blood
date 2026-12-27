@@ -1,0 +1,8 @@
+/// `socketio-chat`: a chat room with a web page. An example of the `socketio` server.
+Package {
+    name: "socketio-chat"
+    version: "0.1.0"
+    entry: "socketio_chat.main"
+    deps: [Dep { name: "socketio", source: .Path { path: "../socketio" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}

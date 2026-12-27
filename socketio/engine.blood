@@ -1,0 +1,610 @@
+/// Engine.IO protocol 4, the transport under Socket.IO: sessions over HTTP long polling or
+/// WebSocket, heartbeats, and the upgrade from one to the other.
+///
+/// [[Engine]] does no I/O. It takes requests, WebSocket messages and the current time, and
+/// answers with [[Action]]s for the connections and [[Event]]s for the application.
+namespace socketio.engine
+
+/// Separates the packets of one polling body.
+priv const SEPARATOR: u8 = 0x1e
+priv const MS: u64 = 1_000_000
+
+@derive(std.Eq, std.Show)
+pub enum Message {
+    Text { text: str },
+    Binary { bytes: Vec<u8> },
+}
+
+@derive(std.Eq, std.Show)
+pub enum Packet {
+    Open { handshake: str },
+    Close,
+    Ping { data: str },
+    Pong { data: str },
+    Message { message: Message },
+    Upgrade,
+    Noop,
+}
+
+/// Decodes one packet from its text form. Binary messages have none: see [[decode_payload]].
+pub fn Packet.decode(text: str) -> Packet fails { socketio.BadPacket } {
+    if text.len() == 0 { fail socketio.BadPacket { reason: "empty packet" } }
+    let kind = text.byte(0)
+    // Checked before cutting: a cut inside a character of several bytes stops the whole program.
+    if kind < '0' || kind > '6' { fail socketio.BadPacket { reason: "unknown packet type" } }
+    let rest = text[1..text.len()].clone()
+    match kind {
+        '0' => .Open { handshake: rest }
+        '1' => .Close
+        '2' => .Ping { data: rest }
+        '3' => .Pong { data: rest }
+        '4' => .Message { message: .Text { text: rest } }
+        '5' => .Upgrade
+        _ => .Noop
+    }
+}
+
+/// The message that carries `p` in one WebSocket frame.
+pub fn Packet.to_frame(move p: Packet) -> Message {
+    match move p {
+        .Open { handshake } => .Text { text: "0$handshake" }
+        .Close => .Text { text: "1" }
+        .Ping { data } => .Text { text: "2$data" }
+        .Pong { data } => .Text { text: "3$data" }
+        .Message { message } => match move message {
+            .Text { text } => .Text { text: "4$text" }
+            .Binary { bytes } => .Binary { bytes: move bytes }
+        }
+        .Upgrade => .Text { text: "5" }
+        .Noop => .Text { text: "6" }
+    }
+}
+
+/// Encodes `packets` as one polling body.
+pub fn encode_payload(move packets: Vec<Packet>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for p in move packets {
+        if !first { out.push_byte(SEPARATOR) }
+        first = false
+        match p.to_frame() {
+            .Text { text } => out.push_str(text)
+            .Binary { bytes } => {
+                out.push_byte('b')
+                out.push_str(std.enc.base64_str(bytes.view_of(), .Standard))
+            }
+        }
+    }
+    out
+}
+
+/// Decodes a polling body. An empty body is refused.
+pub fn decode_payload(body: [u8]) -> Vec<Packet> fails { socketio.BadPacket } {
+    let out: Vec<Packet> = []
+    let from = 0u64
+    loop {
+        let to = from
+        while to < body.len() && body[to] != SEPARATOR { to += 1 }
+        if to > from && body[from] == 'b' {
+            let bytes = std.enc.base64_decode_vec(body[from + 1..to], .Standard) catch {
+                _ => fail socketio.BadPacket { reason: "invalid base64" }
+            }
+            out.push(.Message { message: .Binary { bytes: move bytes } })
+        } else {
+            let text = std.bytes.to_str(body[from..to]) catch {
+                _ => fail socketio.BadPacket { reason: "invalid UTF-8" }
+            }
+            out.push(Packet.decode(text)?)
+        }
+        if to >= body.len() { break }
+        from = to + 1
+    }
+    out
+}
+
+/// The value of query parameter `key`, percent-decoded, or `None`.
+pub fn query_param(query: str, key: str) -> Option<str> {
+    http.Form.get_cloned(http.Form.parse(query).view_of(), key)
+}
+
+/// Why a session, or a socket in it, ended. `name()` gives the JavaScript library's wording.
+@derive(Copy, std.Eq, std.Show, std.Name)
+pub enum Reason {
+    /// The peer closed the connection or the session.
+    @std.Name(text: "transport close")
+    TransportClose,
+    /// The connection broke, or the peer broke the rules of the transport.
+    @std.Name(text: "transport error")
+    TransportError,
+    /// No pong arrived in time.
+    @std.Name(text: "ping timeout")
+    PingTimeout,
+    /// The peer sent something that is not a valid packet.
+    @std.Name(text: "parse error")
+    ParseError,
+    /// The peer left the namespace.
+    @std.Name(text: "client namespace disconnect")
+    ClientDisconnect,
+    /// This side ended it.
+    @std.Name(text: "server namespace disconnect")
+    ServerDisconnect,
+}
+
+@derive(Copy)
+pub struct Config {
+    /// Time between a pong and the next ping.
+    pub ping_interval_ms: u64 = 25_000,
+    /// How long a ping may go without its pong.
+    pub ping_timeout_ms: u64 = 20_000,
+    /// How long a WebSocket opened to replace polling may take to finish the upgrade.
+    pub upgrade_timeout_ms: u64 = 10_000,
+    /// Largest message, and largest polling request body, accepted from a peer.
+    pub max_payload: u64 = 1_000_000,
+    /// Bytes queued for one peer that is not reading before its session is closed.
+    pub max_queued: u64 = 16_000_000,
+}
+
+/// One HTTP request for the Engine.IO endpoint.
+pub struct Request {
+    pub method: http.Method,
+    pub query: str = "",
+    /// The header lines, kept with the session the request opens.
+    pub headers: str = "",
+    pub body: Vec<u8> = [],
+    /// Whether it is a valid WebSocket upgrade request.
+    pub upgrade: bool = false,
+}
+
+/// What the connections must do. Connections are named by whoever feeds the engine.
+@derive(std.Eq, std.Show)
+pub enum Action {
+    /// Answer the HTTP request waiting on `conn`.
+    Respond { conn: u64, status: u16, body: Vec<u8> },
+    /// Answer the upgrade request waiting on `conn` with `101`.
+    Accept { conn: u64 },
+    /// Send one WebSocket message.
+    Send { conn: u64, message: Message },
+    /// Close the WebSocket once everything before this has been sent.
+    Close { conn: u64 },
+}
+
+@derive(std.Eq, std.Show)
+pub enum Event {
+    Opened { session: u64 },
+    Message { session: u64, message: Message },
+    Closed { session: u64, reason: Reason },
+}
+
+/// Room for one session. `gen` changes each time it is reused, so an old id never names a new
+/// session.
+priv struct Slot {
+    priv gen: u64 = 1,
+    priv live: bool = false,
+    priv sid: str = "",
+    priv headers: str = "",
+    priv query: str = "",
+    /// The WebSocket in use, or `None` while the session is polling.
+    priv ws: Option<u64> = .None,
+    /// A WebSocket that asked to replace polling and has not finished.
+    priv probe: Option<u64> = .None,
+    priv probed: bool = false,
+    priv probe_by: u64 = 0,
+    /// The polling request waiting for packets.
+    priv poll: Option<u64> = .None,
+    priv queue: Vec<Packet> = [],
+    priv queued: u64 = 0,
+    priv dirty: bool = false,
+    /// Over for the application; kept until the peer polls once more and learns it.
+    priv closing: bool = false,
+    priv ping_at: u64 = 0,
+    /// `0` when no ping is waiting for its pong.
+    priv pong_by: u64 = 0,
+}
+
+pub struct Engine {
+    pub config: Config,
+    priv slots: Vec<Slot> = [],
+    priv free: Vec<u64> = [],
+    priv by_sid: Map<str, u64>,
+    priv by_conn: Map<u64, u64>,
+    priv actions: Vec<Action> = [],
+    priv events: Vec<Event> = [],
+    priv dirty: Vec<u64> = [],
+    /// No timer of any session expires before this.
+    priv due: u64 = 0xffff_ffff_ffff_ffff,
+}
+
+pub fn Engine.new(move config: Config) -> Engine {
+    Engine { config: move config, by_sid: Map.new<str, u64>(), by_conn: Map.new<u64, u64>() }
+}
+
+/// A random id of 120 bits in 20 URL-safe characters.
+pub fn random_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(15)?
+    std.enc.base64_str(raw.view_of(), .Url)
+}
+
+/// The place of `session` in `slots`, if it is still open.
+priv fn Engine.slot(e: Engine, session: u64) -> Option<u64> {
+    let i = session & 0xffff_ffff
+    if i < e.slots.len() && e.slots[i].live && e.slots[i].gen == session >> 32 { .Some(i) } else { .None }
+}
+
+priv fn Engine.id(e: Engine, i: u64) -> u64 { (e.slots[i].gen << 32) | i }
+
+pub fn Engine.is_open(e: Engine, session: u64) -> bool {
+    if e.slot(session) is .Some(i) { !e.slots[i].closing } else { false }
+}
+
+/// The header lines of the request that opened `session`.
+pub fn Engine.headers(e: Engine, session: u64) -> Option<str> {
+    if e.slot(session) is .Some(i) { .Some(e.slots[i].headers.clone()) } else { .None }
+}
+
+/// The query string of the request that opened `session`.
+pub fn Engine.query(e: Engine, session: u64) -> Option<str> {
+    if e.slot(session) is .Some(i) { .Some(e.slots[i].query.clone()) } else { .None }
+}
+
+/// Whether `session` runs over WebSocket now.
+pub fn Engine.is_websocket(e: Engine, session: u64) -> bool {
+    if e.slot(session) is .Some(i) { e.slots[i].ws is .Some(_) } else { false }
+}
+
+priv fn Engine.wake_by(mut e: Engine, at: u64) { if at < e.due { e.due = at } }
+
+priv fn Engine.refuse(mut e: Engine, conn: u64, code: u64, message: str) {
+    let body = std.bytes.of_str("{\"code\":$code,\"message\":\"$message\"}")
+    e.actions.push(.Respond { conn, status: 400, body: move body })
+}
+
+/// Queues `p`, or sends it at once on a WebSocket.
+priv fn Engine.deliver(mut e: Engine, i: u64, move p: Packet) {
+    if e.slots[i].ws is .Some(conn) {
+        e.actions.push(.Send { conn, message: p.to_frame() })
+        return
+    }
+    if p is .Message { message } {
+        e.slots[i].queued += match message { .Text { text } => text.len(), .Binary { bytes } => bytes.len() }
+    }
+    e.slots[i].queue.push(move p)
+    if !e.slots[i].dirty {
+        e.slots[i].dirty = true
+        let id = e.id(i)
+        e.dirty.push(id)
+    }
+}
+
+/// Answers the waiting poll with everything queued.
+priv fn Engine.flush(mut e: Engine, i: u64) {
+    e.slots[i].dirty = false
+    if e.slots[i].queue.is_empty() { return }
+    let .Some(conn) = e.slots[i].poll else { return }
+    let packets = std.mem.replace(mut e.slots[i].queue, [])
+    // The JavaScript client forgets messages that share an answer with a close packet, so that
+    // one goes alone, in the next answer.
+    if packets.len() > 1 && packets[packets.len() - 1] is .Close {
+        let _ = packets.try_pop()
+        e.slots[i].queue.push(.Close)
+    }
+    e.slots[i].queued = 0
+    e.slots[i].poll = .None
+    let _ = e.by_conn.remove(conn)
+    e.actions.push(.Respond { conn, status: 200, body: encode_payload(move packets).into_vec() })
+    if e.slots[i].closing && e.slots[i].queue.is_empty() { e.release(i) }
+}
+
+priv fn Engine.release(mut e: Engine, i: u64) {
+    let gen = e.slots[i].gen
+    let _ = e.by_sid.remove(e.slots[i].sid)
+    e.slots[i] = Slot { gen: gen + 1 }
+    e.free.push(i)
+}
+
+/// Ends a session. `tell` ends a waiting poll with a close packet instead of an empty one.
+priv fn Engine.finish(mut e: Engine, i: u64, reason: Reason, tell: bool, now: u64) {
+    if e.slots[i].closing { return }
+    let session = e.id(i)
+    e.events.push(.Closed { session, reason })
+    if e.slots[i].probe is .Some(conn) {
+        let _ = e.by_conn.remove(conn)
+        e.slots[i].probe = .None
+        e.actions.push(.Close { conn })
+    }
+    if e.slots[i].ws is .Some(conn) {
+        let _ = e.by_conn.remove(conn)
+        e.actions.push(.Close { conn })
+        e.release(i)
+        return
+    }
+    e.slots[i].closing = true
+    if reason is .ServerDisconnect {
+        // What was sent before closing must still arrive, so the session waits for the polls.
+        e.deliver(i, .Close)
+        let by = now + e.config.ping_timeout_ms * MS
+        e.slots[i].pong_by = by
+        e.wake_by(by)
+        e.flush(i)
+    } else if e.slots[i].poll is .Some(_) {
+        e.slots[i].queue = [if tell { Packet.Close } else { Packet.Noop }]
+        e.flush(i)
+    } else {
+        e.release(i)
+    }
+}
+
+/// Handles one request of connection `conn`. Every request gets exactly one [[Action.Respond]] or
+/// [[Action.Accept]], now or later.
+pub fn Engine.request(mut e: Engine, conn: u64, move r: Request, now: u64)
+    needs { std.sys.Random } fails { std.os.Errno }
+{
+    if query_param(r.query, "EIO") != .Some("4") {
+        e.refuse(conn, 5, "Unsupported protocol version")
+        return
+    }
+    let transport = query_param(r.query, "transport") ?? ""
+    if transport != "polling" && transport != "websocket" {
+        e.refuse(conn, 0, "Transport unknown")
+        return
+    }
+    let websocket = transport == "websocket"
+    if websocket != r.upgrade {
+        e.refuse(conn, 3, "Bad request")
+        return
+    }
+    let .Some(sid) = query_param(r.query, "sid") else {
+        if !(r.method is .Get) {
+            e.refuse(conn, 2, "Bad handshake method")
+            return
+        }
+        e.open(conn, move r, websocket, now)?
+        return
+    }
+    let found = e.by_sid.lookup(sid)
+    if websocket {
+        // The connection is upgraded first even when it will be closed: a client library reports a
+        // refused upgrade and a closed socket in different ways, and the protocol asks for the second.
+        e.actions.push(.Accept { conn })
+        if found is .Some(i) && e.slots[i].ws is .None && e.slots[i].probe is .None && !e.slots[i].closing {
+            e.slots[i].probe = .Some(conn)
+            e.slots[i].probed = false
+            e.slots[i].probe_by = now + e.config.upgrade_timeout_ms * MS
+            let by = e.slots[i].probe_by
+            e.wake_by(by)
+            let session = e.id(i)
+            e.by_conn.insert(conn, session)
+        } else {
+            e.actions.push(.Close { conn })
+        }
+        return
+    }
+    let .Some(i) = found else {
+        e.refuse(conn, 1, "Session ID unknown")
+        return
+    }
+    if e.slots[i].pong_by != 0 && now >= e.slots[i].pong_by && !e.slots[i].closing {
+        e.finish(i, .PingTimeout, false, now)
+        e.refuse(conn, 1, "Session ID unknown")
+        return
+    }
+    if e.slots[i].ws is .Some(_) {
+        e.refuse(conn, 3, "Bad request")
+        return
+    }
+    match r.method {
+        .Get => e.poll(i, conn, now)
+        .Post => {
+            if e.slots[i].closing {
+                e.refuse(conn, 1, "Session ID unknown")
+                return
+            }
+            let packets = decode_payload(r.body.view_of()) catch {
+                socketio.BadPacket { .. } => {
+                    e.finish(i, .ParseError, true, now)
+                    e.refuse(conn, 3, "Bad request")
+                    return
+                }
+            }
+            let session = e.id(i)
+            for p in move packets {
+                if !e.is_open(session) { break }
+                e.packet(i, move p, now)
+            }
+            e.actions.push(.Respond { conn, status: 200, body: std.bytes.of_str("ok") })
+        }
+        _ => e.refuse(conn, 3, "Bad request")
+    }
+}
+
+priv fn Engine.poll(mut e: Engine, i: u64, conn: u64, now: u64) {
+    if e.slots[i].poll is .Some(_) {
+        e.finish(i, .TransportError, true, now)
+        e.refuse(conn, 3, "Bad request")
+        return
+    }
+    let session = e.id(i)
+    e.slots[i].poll = .Some(conn)
+    e.by_conn.insert(conn, session)
+    // While the peer moves to WebSocket, a poll must not hang: the peer waits for it to end.
+    if e.slots[i].queue.is_empty() && e.slots[i].probed { e.deliver(i, .Noop) }
+    e.flush(i)
+}
+
+priv fn Engine.open(mut e: Engine, conn: u64, move r: Request, websocket: bool, now: u64)
+    needs { std.sys.Random } fails { std.os.Errno }
+{
+    let sid = random_id()?
+    let i = e.free.try_pop() ?? e.slots.len()
+    if i == e.slots.len() { e.slots.push(Slot {}) }
+    e.slots[i].live = true
+    e.slots[i].sid = sid.clone()
+    let Request { headers, query, .. } = move r
+    e.slots[i].headers = move headers
+    e.slots[i].query = move query
+    let ping_at = now + e.config.ping_interval_ms * MS
+    e.slots[i].ping_at = ping_at
+    e.wake_by(ping_at)
+    let session = e.id(i)
+    let upgrades = if websocket { "" } else { "\"websocket\"" }
+    let handshake = "{\"sid\":\"$sid\",\"upgrades\":[$upgrades],\"pingInterval\":${e.config.ping_interval_ms},\"pingTimeout\":${e.config.ping_timeout_ms},\"maxPayload\":${e.config.max_payload}}"
+    e.by_sid.insert(move sid, i)
+    if websocket {
+        e.slots[i].ws = .Some(conn)
+        e.by_conn.insert(conn, session)
+        e.actions.push(.Accept { conn })
+        e.deliver(i, .Open { handshake })
+    } else {
+        e.actions.push(.Respond { conn, status: 200, body: encode_payload([Packet.Open { handshake }]).into_vec() })
+    }
+    e.events.push(.Opened { session })
+}
+
+/// Handles one packet of the session's own transport.
+priv fn Engine.packet(mut e: Engine, i: u64, move p: Packet, now: u64) {
+    match move p {
+        .Message { message } => {
+            let session = e.id(i)
+            e.events.push(.Message { session, message: move message })
+        }
+        .Pong { .. } => {
+            e.slots[i].pong_by = 0
+            let at = now + e.config.ping_interval_ms * MS
+            e.slots[i].ping_at = at
+            e.wake_by(at)
+        }
+        .Close => e.finish(i, .TransportClose, false, now)
+        // Only the server sends these.
+        .Ping { .. } | .Open { .. } => e.finish(i, .TransportError, true, now)
+        .Upgrade | .Noop => {}
+    }
+}
+
+/// Handles one complete WebSocket message.
+pub fn Engine.frame(mut e: Engine, conn: u64, move message: Message, now: u64) {
+    let .Some(session) = e.by_conn.lookup(conn) else { return }
+    let .Some(i) = e.slot(session) else { return }
+    if e.slots[i].probe == .Some(conn) {
+        let text = if move message is .Text { text } { move text } else { "" }
+        if text == "2probe" {
+            e.actions.push(.Send { conn, message: .Text { text: "3probe" } })
+            e.slots[i].probed = true
+            if e.slots[i].poll is .Some(_) {
+                if e.slots[i].queue.is_empty() { e.deliver(i, .Noop) }
+                e.flush(i)
+            }
+        } else if text == "5" && e.slots[i].probed {
+            if e.slots[i].poll is .Some(_) {
+                if e.slots[i].queue.is_empty() { e.deliver(i, .Noop) }
+                e.flush(i)
+            }
+            e.slots[i].probe = .None
+            e.slots[i].ws = .Some(conn)
+            let queued = std.mem.replace(mut e.slots[i].queue, [])
+            e.slots[i].queued = 0
+            for p in move queued { e.deliver(i, move p) }
+        } else {
+            e.slots[i].probe = .None
+            e.slots[i].probed = false
+            let _ = e.by_conn.remove(conn)
+            e.actions.push(.Close { conn })
+        }
+        return
+    }
+    match move message {
+        .Binary { bytes } => e.packet(i, .Message { message: .Binary { bytes: move bytes } }, now)
+        .Text { text } => {
+            let p = Packet.decode(text) catch {
+                socketio.BadPacket { .. } => { e.finish(i, .ParseError, true, now); return }
+            }
+            e.packet(i, move p, now)
+        }
+    }
+}
+
+/// Tells the engine that `conn` is gone. Call it for every connection that ends by itself.
+pub fn Engine.conn_closed(mut e: Engine, conn: u64, reason: Reason, now: u64) {
+    let .Some(session) = e.by_conn.remove(conn) else { return }
+    let .Some(i) = e.slot(session) else { return }
+    if e.slots[i].probe == .Some(conn) {
+        e.slots[i].probe = .None
+        e.slots[i].probed = false
+        return
+    }
+    e.slots[i].poll = .None
+    e.slots[i].ws = .None
+    if e.slots[i].closing { e.release(i) } else { e.finish(i, reason, false, now) }
+}
+
+/// Sends a message. Returns `false` when the session is over.
+pub fn Engine.send(mut e: Engine, session: u64, move message: Message, now: u64) -> bool {
+    let .Some(i) = e.slot(session) else { return false }
+    if e.slots[i].closing { return false }
+    e.deliver(i, .Message { message: move message })
+    if e.slots[i].queued > e.config.max_queued {
+        e.finish(i, .TransportError, true, now)
+        return false
+    }
+    true
+}
+
+/// Ends a session after sending what is queued.
+pub fn Engine.close(mut e: Engine, session: u64, reason: Reason, now: u64) {
+    if e.slot(session) is .Some(i) { e.finish(i, reason, true, now) }
+}
+
+/// Runs the timers. Cheap when none is due.
+pub fn Engine.tick(mut e: Engine, now: u64) {
+    if now < e.due { return }
+    e.due = 0xffff_ffff_ffff_ffff
+    for i in 0..e.slots.len() {
+        if !e.slots[i].live { continue }
+        if e.slots[i].probe is .Some(conn) {
+            if now >= e.slots[i].probe_by {
+                e.slots[i].probe = .None
+                e.slots[i].probed = false
+                let _ = e.by_conn.remove(conn)
+                e.actions.push(.Close { conn })
+            } else {
+                let by = e.slots[i].probe_by
+                e.wake_by(by)
+            }
+        }
+        if e.slots[i].pong_by != 0 {
+            if now < e.slots[i].pong_by {
+                let by = e.slots[i].pong_by
+                e.wake_by(by)
+            } else if e.slots[i].closing {
+                e.release(i)
+            } else {
+                e.finish(i, .PingTimeout, false, now)
+            }
+        } else if now >= e.slots[i].ping_at {
+            // Counted from when the ping was due, unless the program was busy and this is late.
+            let from = if now - e.slots[i].ping_at < 10 * MS { e.slots[i].ping_at } else { now }
+            let by = from + e.config.ping_timeout_ms * MS
+            e.slots[i].pong_by = by
+            e.deliver(i, .Ping { data: "" })
+            e.wake_by(by)
+        } else {
+            let at = e.slots[i].ping_at
+            e.wake_by(at)
+        }
+    }
+}
+
+/// When [[Engine.tick]] next has something to do.
+pub fn Engine.deadline(e: Engine) -> u64 { e.due }
+
+/// The actions since the last call, in the order they must happen.
+pub fn Engine.take_actions(mut e: Engine) -> Vec<Action> {
+    let dirty = std.mem.replace(mut e.dirty, [])
+    for id in dirty {
+        if e.slot(id) is .Some(i) && e.slots[i].dirty { e.flush(i) }
+    }
+    std.mem.replace(mut e.actions, [])
+}
+
+/// The events since the last call, oldest first.
+pub fn Engine.take_events(mut e: Engine) -> Vec<Event> { std.mem.replace(mut e.events, []) }
+
+pub fn Engine.has_events(e: Engine) -> bool { !e.events.is_empty() }

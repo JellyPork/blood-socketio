@@ -1,0 +1,403 @@
+/// Sessions and sockets without a network: requests, frames and time go in, actions come out.
+namespace socketio
+
+priv const T: u64 = 1_000_000
+
+/// Ids that differ on every call and are the same on every run.
+priv layer CountingRandom(calls: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seed = std.sync.Shared.with_mutex<u64, u64>(calls, |mut c: u64| -> u64 { c += 1; c })
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+priv fn new_hub() -> Hub { Hub.new(engine.Config {}, 10, 45_000) }
+
+priv fn get(query: str) -> engine.Request { engine.Request { method: .Get, query: "EIO=4&transport=$query" } }
+
+priv fn post(sid: str, body: str) -> engine.Request {
+    engine.Request { method: .Post, query: "EIO=4&transport=polling&sid=$sid", body: std.bytes.of_str(body) }
+}
+
+/// What the actions since the last call did, one line each.
+priv fn done(mut h: Hub) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in h.engine.take_actions() {
+        out.push(match a {
+            .Respond { conn, status, body } => "$conn: $status ${std.bytes.to_str(body.view_of()) ?? "?"}"
+            .Accept { conn } => "$conn: accept"
+            .Send { conn, message } => match message {
+                .Text { text } => "$conn> $text"
+                .Binary { bytes } => "$conn> $bytes"
+            }
+            .Close { conn } => "$conn: close"
+        })
+    }
+    out
+}
+
+priv fn say(mut h: Hub, conn: u64, text: str) {
+    let now = h.now
+    h.engine.frame(conn, .Text { text: text.clone() }, now)
+}
+
+/// Opens a WebSocket on `conn` and joins `nsp`.
+priv fn joined(mut h: Hub, conn: u64, nsp: str) -> Socket needs { std.sys.Random } fails { std.os.Errno } {
+    let r = get("websocket")
+    r.upgrade = true
+    let now = h.now
+    h.engine.request(conn, move r, now)?
+    say(mut h, conn, "40$nsp,")
+    let .Some(.Connect { socket, .. }) = h.next() else { assert false; return Socket { id: 0 } }
+    assert h.accept(socket)?
+    let _ = done(mut h)
+    socket
+}
+
+/// Opens a polling session on connection 1 and returns its `sid`.
+priv fn polling(mut h: Hub) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let now = h.now
+    h.engine.request(1, get("polling"), now)?
+    let first = done(mut h)
+    let text = first[0].clone()
+    let from = (text.find("\"sid\":\"") ?? 0) + 7
+    text[from..from + 20].clone()
+}
+
+test "a polling session delivers what was queued, then waits" {
+    let calls = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { CountingRandom(calls) } {
+        let h = new_hub()
+        let sid = polling(mut h)?
+        h.engine.request(2, post(sid, "40"), 0)?
+        let .Some(.Connect { socket, .. }) = h.next() else { assert false; return }
+        assert h.accept(socket)?
+        assert h.emit(socket, "a", Args.text("b"))
+        assert done(mut h) == ["2: 200 ok"]
+        h.engine.request(3, get("polling&sid=$sid"), 0)?
+        assert done(mut h) == ["3: 200 40{\"sid\":\"${h.sid(socket) ?? ""}\"}\u{1e}42[\"a\",\"b\"]"]
+        h.engine.request(4, get("polling&sid=$sid"), 0)?
+        assert done(mut h) == []
+        assert h.emit(socket, "c", Args.new())
+        assert done(mut h) == ["4: 200 42[\"c\"]"]
+    }
+}
+
+test "closing a polling session still delivers its last messages" {
+    let calls = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { CountingRandom(calls) } {
+        let h = new_hub()
+        let sid = polling(mut h)?
+        h.engine.request(2, post(sid, "40"), 0)?
+        let .Some(.Connect { socket, .. }) = h.next() else { assert false; return }
+        assert h.accept(socket)?
+        h.engine.request(3, get("polling&sid=$sid"), 0)?
+        let _ = done(mut h)
+        assert h.emit(socket, "bye", Args.new())
+        h.close(socket)
+        assert h.next() == .Some(.Disconnect { socket, nsp: "/", reason: .ServerDisconnect })
+        assert !h.emit(socket, "late", Args.new())
+        h.engine.request(4, get("polling&sid=$sid"), 0)?
+        assert done(mut h) == ["4: 200 42[\"bye\"]"]
+        h.engine.request(5, get("polling&sid=$sid"), 0)?
+        assert done(mut h) == ["5: 200 1"]
+        h.engine.request(6, get("polling&sid=$sid"), 0)?
+        assert done(mut h)[0].starts_with("6: 400")
+    }
+}
+
+test "a silent client is dropped after a ping" {
+    let calls = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { CountingRandom(calls) } {
+        let h = new_hub()
+        let socket = joined(mut h, 1, "/")?
+        h.tick(24_999 * T)
+        assert done(mut h) == []
+        h.tick(25_000 * T)
+        assert done(mut h) == ["1> 2"]
+        say(mut h, 1, "3")
+        h.tick(50_000 * T)
+        assert done(mut h) == ["1> 2"]
+        h.tick(69_999 * T)
+        assert h.next() is .None
+        h.tick(70_000 * T)
+        assert h.next() == .Some(.Disconnect { socket, nsp: "/", reason: .PingTimeout })
+        assert done(mut h) == ["1: close"]
+    }
+}
+
+test "a session that never joins a namespace is closed" {
+    let calls = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { CountingRandom(calls) } {
+        let h = new_hub()
+        let r = get("websocket")
+        r.upgrade = true
+        h.engine.request(1, move r, 0)?
+        assert h.next() is .None
+        let _ = done(mut h)
+        h.tick(25_000 * T)
+        say(mut h, 1, "3")
+        let _ = done(mut h)
+        h.tick(45_000 * T)
+        assert done(mut h) == ["1: close"]
+    }
+}
+
+test "moves from polling to WebSocket without losing messages" {
+    let calls = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { CountingRandom(calls) } {
+        let h = new_hub()
+        let sid = polling(mut h)?
+        h.engine.request(2, post(sid, "40"), 0)?
+        let .Some(.Connect { socket, .. }) = h.next() else { assert false; return }
+        assert h.accept(socket)?
+        h.engine.request(3, get("polling&sid=$sid"), 0)?
+        let _ = done(mut h)
+        h.engine.request(4, get("polling&sid=$sid"), 0)?
+        let r = get("websocket&sid=$sid")
+        r.upgrade = true
+        h.engine.request(9, move r, 0)?
+        assert done(mut h) == ["9: accept"]
+        say(mut h, 9, "2probe")
+        assert done(mut h) == ["9> 3probe", "4: 200 6"]
+        assert h.emit(socket, "between", Args.new())
+        assert done(mut h) == []
+        say(mut h, 9, "5")
+        assert done(mut h) == ["9> 42[\"between\"]"]
+        assert h.engine.is_websocket(h.peers[0].session)
+        h.engine.request(5, get("polling&sid=$sid"), 0)?
+        assert done(mut h)[0].starts_with("5: 400")
+        // A second WebSocket cannot take the session.
+        let again = get("websocket&sid=$sid")
+        again.upgrade = true
+        h.engine.request(10, move again, 0)?
+        assert done(mut h) == ["10: accept", "10: close"]
+        assert h.is_connected(socket)
+    }
+}
+
+test "an upgrade that stalls or fails leaves polling as it was" {
+    let calls = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { CountingRandom(calls) } {
+        let h = new_hub()
+        let sid = polling(mut h)?
+        let r = get("websocket&sid=$sid")
+        r.upgrade = true
+        h.engine.request(9, move r, 0)?
+        let _ = done(mut h)
+        // `5` without a probe first.
+        say(mut h, 9, "5")
+        assert done(mut h) == ["9: close"]
+        let slow = get("websocket&sid=$sid")
+        slow.upgrade = true
+        h.engine.request(10, move slow, 0)?
+        let _ = done(mut h)
+        h.tick(10_000 * T)
+        assert done(mut h) == ["10: close"]
+        let gone = get("websocket&sid=$sid")
+        gone.upgrade = true
+        h.engine.request(11, move gone, 0)?
+        say(mut h, 11, "2probe")
+        h.engine.conn_closed(11, .TransportClose, 0)
+        let _ = done(mut h)
+        h.engine.request(2, post(sid, "40"), 0)?
+        assert h.next() is .Some(.Connect { .. })
+    }
+}
+
+test "bad requests are refused" {
+    let calls = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { CountingRandom(calls) } {
+        let h = new_hub()
+        for query in ["", "EIO=3&transport=polling", "EIO=4", "EIO=4&transport=x", "EIO=4&transport=polling&sid=nope", "EIO=4&transport=websocket"] {
+            h.engine.request(1, engine.Request { method: .Get, query: query.clone() }, 0)?
+            let out = done(mut h)
+            assert out.len() == 1
+            assert out[0].starts_with("1: 400")
+        }
+        for body in ["", "abc", "9", "b!!!", "4a\u{1e}"] {
+            let sid = polling(mut h)?
+            h.engine.request(2, post(sid, body), 0)?
+            assert done(mut h)[0].starts_with("2: 400")
+            h.engine.request(3, get("polling&sid=$sid"), 0)?
+            assert done(mut h)[0].starts_with("3: 400")
+        }
+    }
+}
+
+test "rooms reach their members and nobody else" {
+    let calls = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { CountingRandom(calls) } {
+        let h = new_hub()
+        let a = joined(mut h, 1, "/")?
+        let b = joined(mut h, 2, "/")?
+        let c = joined(mut h, 3, "/x")?
+        assert h.join(a, "r")
+        assert h.join(a, "r")
+        assert h.join(b, "r")
+        assert h.join(c, "r")
+        assert h.members(.{ room: .Some("r") }) == [a, b]
+        assert h.broadcast(.{ room: .Some("r") }, "e", Args.new()) == 2
+        assert done(mut h) == ["1> 42[\"e\"]", "2> 42[\"e\"]"]
+        assert h.broadcast(.{ room: .Some("r"), except: .Some(a) }, "e", Args.new()) == 1
+        assert h.broadcast(.{ nsp: "/x" }, "e", Args.new()) == 1
+        assert done(mut h) == ["2> 42[\"e\"]", "3> 42/x,[\"e\"]"]
+        assert h.broadcast(.{ room: .Some("none") }, "e", Args.new()) == 0
+        assert h.leave(a, "r")
+        assert !h.leave(a, "r")
+        h.engine.conn_closed(2, .TransportClose, 0)
+        assert h.next() == .Some(.Disconnect { socket: b, nsp: "/", reason: .TransportClose })
+        assert h.members(.{ room: .Some("r") }) == []
+        assert h.members(.{}) == [a]
+        assert !h.join(b, "r")
+    }
+}
+
+test "acknowledgements arrive once, and only when asked for" {
+    let calls = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { CountingRandom(calls) } {
+        let h = new_hub()
+        let socket = joined(mut h, 1, "/")?
+        assert h.emit_ack(socket, "q", Args.new()) == .Some(0)
+        assert h.emit_ack(socket, "q", Args.new()) == .Some(1)
+        assert done(mut h) == ["1> 420[\"q\"]", "1> 421[\"q\"]"]
+        say(mut h, 1, "431[5]")
+        say(mut h, 1, "431[5]")
+        say(mut h, 1, "437[5]")
+        assert h.next() == .Some(.Ack { socket, id: 1, args: Args.json(5u64) })
+        assert h.next() is .None
+        say(mut h, 1, "4212[\"hi\"]")
+        assert h.next() == .Some(.Event { socket, name: "hi", args: Args.new(), ack: .Some(12) })
+        let answer = Args.new()
+        answer.push_binary([7])
+        assert h.reply(socket, 12, answer)
+        assert done(mut h) == ["1> 461-12[{\"_placeholder\":true,\"num\":0}]", "1> [7]"]
+    }
+}
+
+test "a client outside a namespace is not heard" {
+    let calls = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { CountingRandom(calls) } {
+        let h = new_hub()
+        // Nothing joined yet: the connection ends.
+        let r = get("websocket")
+        r.upgrade = true
+        h.engine.request(1, move r, 0)?
+        say(mut h, 1, "42[\"a\"]")
+        say(mut h, 1, "40")
+        assert h.next() is .None
+        // Waiting for an answer, then refused.
+        let s = get("websocket")
+        s.upgrade = true
+        h.engine.request(2, move s, 0)?
+        say(mut h, 2, "40/x,{\"k\":1}")
+        say(mut h, 2, "42/x,[\"early\"]")
+        let .Some(.Connect { socket, nsp, auth }) = h.next() else { assert false; return }
+        assert nsp == "/x"
+        assert auth.encode() == "{\"k\":1}"
+        assert h.next() is .None
+        let _ = done(mut h)
+        assert !h.emit(socket, "e", Args.new())
+        h.refuse(socket, "no \"way\"")
+        assert done(mut h) == ["2> 44/x,{\"message\":\"no \\\"way\\\"\"}"]
+        assert !h.accept(socket)?
+    }
+}
+
+test "a handle never names another client" {
+    let calls = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { CountingRandom(calls) } {
+        let h = new_hub()
+        let old = joined(mut h, 1, "/")?
+        say(mut h, 1, "41")
+        assert h.next() == .Some(.Disconnect { socket: old, nsp: "/", reason: .ClientDisconnect })
+        let new = joined(mut h, 2, "/")?
+        assert new != old
+        assert !h.emit(old, "e", Args.new())
+        assert h.sid(old) is .None
+        assert h.sid(new) is .Some(_)
+        h.disconnect(old)
+        h.close(old)
+        assert h.is_connected(new)
+    }
+}
+
+test "a client that does not read is dropped" {
+    let calls = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { CountingRandom(calls) } {
+        let h = Hub.new(engine.Config { max_queued: 1000 }, 10, 45_000)
+        let sid = polling(mut h)?
+        h.engine.request(2, post(sid, "40"), 0)?
+        let .Some(.Connect { socket, .. }) = h.next() else { assert false; return }
+        assert h.accept(socket)?
+        let sent = 0u64
+        while h.emit(socket, "flood", Args.text("0123456789")) { sent += 1 }
+        assert sent < 60
+        assert h.next() == .Some(.Disconnect { socket, nsp: "/", reason: .TransportError })
+    }
+}
+
+test "reads the headers and query of the connection" {
+    let calls = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { CountingRandom(calls) } {
+        let h = new_hub()
+        let r = get("polling&color=dark%20red")
+        r.headers = "Host: x\r\nCookie:  a=b \r\n"
+        h.engine.request(1, move r, 0)?
+        let first = done(mut h)
+        let from = (first[0].find("\"sid\":\"") ?? 0) + 7
+        h.engine.request(2, post(first[0][from..from + 20].clone(), "40"), 0)?
+        let .Some(.Connect { socket, .. }) = h.next() else { assert false; return }
+        assert h.header(socket, "cookie") == .Some("a=b")
+        assert h.header(socket, "x") is .None
+        assert h.query(socket, "color") == .Some("dark red")
+    }
+}
+
+test "a session id is never used twice" {
+    let calls = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { CountingRandom(calls) } {
+        let e = engine.Engine.new(engine.Config {})
+        e.request(1, get("polling"), 0)?
+        let first = e.take_events()
+        let .Opened { session: old } = first[0] else { assert false; return }
+        e.close(old, .TransportClose, 0)
+        e.request(2, get("polling"), 0)?
+        let second = e.take_events()
+        let .Opened { session: new } = second[1] else { assert false; return }
+        assert old != new
+        assert !e.send(old, .Text { text: "x" }, 0)
+        assert e.is_open(new)
+    }
+}
+
+test "a second WebSocket cannot push out one that is upgrading" {
+    let calls = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { CountingRandom(calls) } {
+        let h = new_hub()
+        let sid = polling(mut h)?
+        for conn in [8u64, 9] {
+            let r = get("websocket&sid=$sid")
+            r.upgrade = true
+            h.engine.request(conn, move r, 0)?
+        }
+        assert done(mut h) == ["8: accept", "9: accept", "9: close"]
+        say(mut h, 8, "2probe")
+        assert done(mut h) == ["8> 3probe"]
+    }
+}

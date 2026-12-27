@@ -1,0 +1,6 @@
+refused: refused by the server: {"message":"no token"}
+joined: true
+ack: true true
+event: ask ["q", {"_placeholder":true,"num":0}] [[9]]
+event: after-ping [1] []
+end: server namespace disconnect

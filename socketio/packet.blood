@@ -1,0 +1,276 @@
+/// Socket.IO protocol 5 packets: the text encoding, and binary attachments, which travel as
+/// separate messages after the packet that mentions them.
+namespace socketio
+
+/// Why a peer's packet was refused. The connection it came from must be closed.
+@derive(std.Eq, std.Show)
+pub struct BadPacket {
+    pub reason: str,
+}
+
+/// The arguments of an event or an acknowledgement. Binary data sits in `attachments`; the JSON
+/// in `values` refers to it with `{"_placeholder":true,"num":0}` objects, at any depth.
+@derive(std.Eq, std.Show)
+pub struct Args {
+    pub values: Vec<std.json.Value>,
+    pub attachments: Vec<Vec<u8>>,
+}
+
+pub fn Args.new() -> Args { Args { values: [], attachments: [] } }
+
+/// One string argument.
+pub fn Args.text(text: str) -> Args {
+    let a = Args.new()
+    a.push_text(text)
+    a
+}
+
+/// One argument of any type with a JSON encoding.
+pub fn Args.json<T: std.Json>(x: T) -> Args {
+    let a = Args.new()
+    a.push_json(x)
+    a
+}
+
+pub fn Args.len(a: Args) -> u64 { a.values.len() }
+
+pub fn Args.push(mut a: Args, move value: std.json.Value) { a.values.push(move value) }
+
+pub fn Args.push_text(mut a: Args, text: str) { a.values.push(.Str { value: text.clone() }) }
+
+/// Appends `x` as JSON. A type whose encoder writes invalid JSON is sent as `null`.
+pub fn Args.push_json<T: std.Json>(mut a: Args, x: T) {
+    a.values.push(std.json.Value.parse(std.json.encode(x)) ?? std.json.Value.Null)
+}
+
+/// Appends a binary argument (a `Buffer` or `ArrayBuffer` on the JavaScript side).
+pub fn Args.push_binary(mut a: Args, bytes: [u8]) {
+    let value = a.attach(bytes)
+    a.values.push(move value)
+}
+
+/// Adds an attachment and returns the JSON value that stands for it, to be placed anywhere
+/// inside an argument.
+pub fn Args.attach(mut a: Args, bytes: [u8]) -> std.json.Value {
+    let num = a.attachments.len()
+    a.attachments.push(bytes.to_vec())
+    std.json.Value.parse("{\"_placeholder\":true,\"num\":$num}") ?? std.json.Value.Null
+}
+
+/// Argument `i` decoded as `T`. An argument that is missing decodes like `null`.
+pub fn Args.at<T: std.Json>(a: Args, i: u64) -> T fails { std.json.Bad } {
+    let text = if a.values.get_view(i) is .Some(v) { v.encode() } else { "null" }
+    std.json.decode<T>(text)?
+}
+
+/// Argument `i` when it is binary.
+pub fn Args.binary(a: Args, i: u64) -> Option<[u8]> from { a } {
+    let .Some(v) = a.values.get_view(i) else { return .None }
+    a.resolve(v)
+}
+
+/// The attachment `value` stands for, or `None` when it is an ordinary JSON value.
+pub fn Args.resolve(a: Args, value: std.json.Value) -> Option<[u8]> from { a } {
+    let .Some(flag) = value.get_view("_placeholder") else { return .None }
+    if !(flag.as_bool() ?? false) { return .None }
+    let .Some(num) = value.get_view("num") else { return .None }
+    let .Some(i) = num.as_u64() else { return .None }
+    if i >= a.attachments.len() { return .None }
+    .Some(a.attachments[i].view_of())
+}
+
+@derive(std.Eq, std.Show)
+pub enum Packet {
+    Connect { nsp: str, auth: Option<std.json.Value> },
+    Disconnect { nsp: str },
+    Event { nsp: str, id: Option<u64>, name: str, args: Args },
+    Ack { nsp: str, id: u64, args: Args },
+    ConnectError { nsp: str, error: std.json.Value },
+}
+
+/// Names the JavaScript library keeps for itself. A packet that uses one is invalid.
+pub fn is_reserved_event(name: str) -> bool {
+    name == "connect" || name == "connect_error" || name == "disconnect" || name == "disconnecting"
+        || name == "newListener" || name == "removeListener"
+}
+
+priv fn push_head(mut out: str, kind: u8, attachments: u64, nsp: str, id: Option<u64>) {
+    out.push_u64((kind - '0').to_u64())
+    if attachments > 0 {
+        out.push_u64(attachments)
+        out.push("-")
+    }
+    if nsp != "/" {
+        out.push(nsp)
+        out.push(",")
+    }
+    if id is .Some(n) { out.push_u64(n) }
+}
+
+priv fn push_list(mut out: str, name: Option<str>, values: Vec<std.json.Value>) {
+    out.push("[")
+    let first = true
+    if name is .Some(n) {
+        out.push(std.json.encode(n))
+        first = false
+    }
+    for v in values {
+        if !first { out.push(",") }
+        first = false
+        out.push(v.encode())
+    }
+    out.push("]")
+}
+
+/// The text of an event. Its attachments follow it, one binary message each, in order.
+pub fn encode_event(nsp: str, id: Option<u64>, name: str, args: Args) -> str {
+    let out = ""
+    let n = args.attachments.len()
+    push_head(mut out, if n > 0 { '5' } else { '2' }, n, nsp, id)
+    push_list(mut out, .Some(name.clone()), args.values)
+    out
+}
+
+pub fn encode_ack(nsp: str, id: u64, args: Args) -> str {
+    let out = ""
+    let n = args.attachments.len()
+    push_head(mut out, if n > 0 { '6' } else { '3' }, n, nsp, .Some(id))
+    push_list(mut out, .None, args.values)
+    out
+}
+
+/// The text of any packet.
+pub fn Packet.encode(p: Packet) -> str {
+    match p {
+        .Connect { nsp, auth } => {
+            let out = ""
+            push_head(mut out, '0', 0, nsp, .None)
+            if auth is .Some(v) { out.push(v.encode()) }
+            out
+        }
+        .Disconnect { nsp } => {
+            let out = ""
+            push_head(mut out, '1', 0, nsp, .None)
+            out
+        }
+        .Event { nsp, id, name, args } => encode_event(nsp, id, name, args)
+        .Ack { nsp, id, args } => encode_ack(nsp, id, args)
+        .ConnectError { nsp, error } => {
+            let out = ""
+            push_head(mut out, '4', 0, nsp, .None)
+            out.push(error.encode())
+            out
+        }
+    }
+}
+
+/// Reads digits at `at`, or `None` when there is none. More digits than a `u64` holds is an error.
+priv fn read_digits(text: str, mut at: u64) -> Option<u64> fails { BadPacket } {
+    let start = at
+    let n = 0u64
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' {
+        n = try { n.checked_mul(10)?.checked_add((text.byte(at) - '0').to_u64())? } catch {
+            _ => fail BadPacket { reason: "number too large" }
+        }
+        at += 1
+    }
+    if at == start { .None } else { .Some(n) }
+}
+
+/// Rebuilds packets from the messages of one connection: a text, then as many binary messages as
+/// the text announced.
+pub struct Decoder {
+    priv partial: Option<Packet> = .None,
+    priv received: Vec<Vec<u8>> = [],
+    priv missing: u64 = 0,
+    priv max_attachments: u64 = 10,
+}
+
+pub fn Decoder.new(max_attachments: u64) -> Decoder { Decoder { max_attachments } }
+
+/// Takes a text message. `None` means the packet still waits for its attachments.
+pub fn Decoder.text(mut d: Decoder, text: str) -> Option<Packet> fails { BadPacket } {
+    if d.missing > 0 { fail BadPacket { reason: "text while waiting for attachments" } }
+    if text.len() == 0 { fail BadPacket { reason: "empty packet" } }
+    let kind = text.byte(0)
+    if kind < '0' || kind > '6' { fail BadPacket { reason: "unknown packet type" } }
+    let at = 1u64
+    let expected = 0u64
+    if kind == '5' || kind == '6' {
+        let .Some(n) = read_digits(text, mut at)? else { fail BadPacket { reason: "missing attachment count" } }
+        if at >= text.len() || text.byte(at) != '-' { fail BadPacket { reason: "missing attachment count" } }
+        if n > d.max_attachments { fail BadPacket { reason: "too many attachments" } }
+        at += 1
+        expected = n
+    }
+    let nsp = "/"
+    if at < text.len() && text.byte(at) == '/' {
+        let end = at
+        while end < text.len() && text.byte(end) != ',' { end += 1 }
+        nsp = text[at..end].clone()
+        at = if end < text.len() { end + 1 } else { end }
+    }
+    let id = read_digits(text, mut at)?
+    let payload: Option<std.json.Value> = if at < text.len() {
+        .Some(std.json.Value.parse(text[at..text.len()].clone()) catch { _ => fail BadPacket { reason: "invalid JSON" } })
+    } else { .None }
+    let packet: Packet = match kind {
+        '0' => {
+            if payload is .Some(v) && !v.is_object() { fail BadPacket { reason: "invalid payload" } }
+            .Connect { nsp, auth: move payload }
+        }
+        '1' => {
+            if payload is .Some(_) { fail BadPacket { reason: "invalid payload" } }
+            .Disconnect { nsp }
+        }
+        '4' => {
+            let .Some(error) = move payload else { fail BadPacket { reason: "invalid payload" } }
+            if !error.is_object() && !error.is_str() { fail BadPacket { reason: "invalid payload" } }
+            .ConnectError { nsp, error: move error }
+        }
+        _ => {
+            let .Some(list) = move payload else { fail BadPacket { reason: "invalid payload" } }
+            let std.json.Value.List { items } = move list else { fail BadPacket { reason: "invalid payload" } }
+            let values: Vec<std.json.Value> = Vec { items: move items }
+            if kind == '3' || kind == '6' {
+                let .Some(n) = id else { fail BadPacket { reason: "acknowledgement without an id" } }
+                .Ack { nsp, id: n, args: Args { values: move values, attachments: [] } }
+            } else {
+                if values.is_empty() { fail BadPacket { reason: "event without a name" } }
+                let first = values.remove(0) catch { std.NotFound {} => fail BadPacket { reason: "event without a name" } }
+                let name = match first {
+                    .Str { value } => value.clone()
+                    .Number { value } => value.text.clone()
+                    _ => fail BadPacket { reason: "event without a name" }
+                }
+                if is_reserved_event(name) { fail BadPacket { reason: "reserved event name" } }
+                .Event { nsp, id, name, args: Args { values: move values, attachments: [] } }
+            }
+        }
+    }
+    if expected == 0 { return .Some(move packet) }
+    d.missing = expected
+    d.partial = .Some(move packet)
+    .None
+}
+
+/// Takes a binary message, the next attachment of the packet being rebuilt.
+pub fn Decoder.binary(mut d: Decoder, move bytes: Vec<u8>) -> Option<Packet> fails { BadPacket } {
+    if d.missing == 0 { fail BadPacket { reason: "unexpected binary message" } }
+    d.received.push(move bytes)
+    d.missing -= 1
+    if d.missing > 0 { return .None }
+    let attachments = std.mem.replace(mut d.received, [])
+    let .Some(packet) = std.mem.replace(mut d.partial, .None) else { return .None }
+    match move packet {
+        .Event { nsp, id, name, args } => {
+            let Args { values, .. } = move args
+            .Some(.Event { nsp, id, name, args: Args { values: move values, attachments: move attachments } })
+        }
+        .Ack { nsp, id, args } => {
+            let Args { values, .. } = move args
+            .Some(.Ack { nsp, id, args: Args { values: move values, attachments: move attachments } })
+        }
+        other => .Some(move other)
+    }
+}

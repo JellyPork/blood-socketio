@@ -1,0 +1,71 @@
+namespace socketio_conformance
+
+priv fn options(path: str) -> socketio.Options {
+    socketio.Options {
+        path: path.clone(),
+        cors_origins: ["*"],
+        engine: socketio.engine.Config { ping_interval_ms: 300, ping_timeout_ms: 200 },
+    }
+}
+
+/// Sends every Engine.IO message back.
+priv fn engine_echo(port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let server = socketio.Server.bind(std.sys.SocketAddr.localhost(port), options("/engine.io/"))?
+    defer server.close()
+    while true {
+        for event in server.io.engine.take_events() {
+            if event is .Message { session, message } {
+                let now = std.sys.Clock.now()
+                let _ = server.io.engine.send(session, message.clone(), now)
+            }
+        }
+        let _ = server.turn(.None)?
+    }
+}
+
+/// The behaviour the Socket.IO suite expects: two namespaces, `message` echoed as `message-back`,
+/// `message-with-ack` acknowledged with its own arguments.
+priv fn socket_echo(port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let server = socketio.Server.bind(std.sys.SocketAddr.localhost(port), options("/socket.io/"))?
+    defer server.close()
+    while true {
+        let .Some(incoming) = server.next()? else { continue }
+        match incoming {
+            .Connect { socket, nsp, auth } => {
+                if nsp == "/" || nsp == "/custom" {
+                    let _ = server.io.accept(socket)?
+                    // The suite starts listening for the second message only after it has handled
+                    // the first, and misses it when both arrive in one read.
+                    let _ = server.turn(.Some(0))?
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    let _ = server.io.emit(socket, "auth", socketio.Args.json(auth))
+                } else {
+                    server.io.refuse(socket, "Invalid namespace")
+                }
+            }
+            .Event { socket, name, args, ack } => {
+                if name == "message" { let _ = server.io.emit(socket, "message-back", args) }
+                if name == "message-with-ack" && ack is .Some(id) { let _ = server.io.reply(socket, id, args) }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn main() -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns }
+{
+    let mode = std.os.args().get(0) ?? "socket"
+    let port = (std.num.parse_u64(std.os.args().get(1) ?? "3000") ?? 3000).to_u16()
+    try {
+        if mode == "engine" { engine_echo(port)? }
+        else if mode == "interop" { interop_server(port)? }
+        else if mode == "client" { provide { http.DnsLookup } { interop_client("http://127.0.0.1:$port")? } }
+        else { socket_echo(port)? }
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("network: ${kind.message()}"); 1 }
+        std.os.Errno { code } => { std.sys.Stdio.eprintln("random: error $code"); 1 }
+        e => { std.sys.Stdio.eprintln("$e"); 1 }
+    }
+}
