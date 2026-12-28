@@ -7,8 +7,8 @@ Only the latest release gets fixes.
 
 ## Reporting a vulnerability
 
-[Open an issue](https://github.com/JellyPork/blood-socketio/issues/new) that says you found a security
-problem and nothing about how it works. I'll reply there to arrange a private way to send the details.
+Use [GitHub's private report form](https://github.com/JellyPork/blood-socketio/security/advisories/new).
+Please don't open a public issue for it.
 
 If the problem is in Blood or its `http` package, follow
 [Blood's security policy](https://github.com/anomalyco/blood/blob/dev/.github/SECURITY.md).
