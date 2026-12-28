@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.24
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.25
       - uses: actions/setup-node@v5
         with:
           node-version: 24

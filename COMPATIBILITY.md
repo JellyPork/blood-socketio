@@ -2,6 +2,7 @@
 
 | socketio | Blood | Checked on |
 |---|---|---|
+| 0.1.1 | 0.0.25 | Linux x86-64 (Arch, glibc 2.44), Intel i5-11400H |
 | 0.1.0 | 0.0.24 | Linux x86-64 (Arch, glibc 2.44), Intel i5-11400H |
 
 Blood has no backward compatibility before 1.0, so expect each Blood release to need a new `socketio`

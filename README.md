@@ -9,7 +9,7 @@ over HTTP long polling and WebSocket.
 
 > [!WARNING]
 > This package is experimental. Blood is pre-alpha, and nobody has audited this code. Don't put it on
-> the open internet. Only Blood 0.0.24 is [supported](COMPATIBILITY.md).
+> the open internet. Only Blood 0.0.25 is [supported](COMPATIBILITY.md).
 
 ## Install
 
@@ -29,7 +29,7 @@ may do. Add this to your root `package.blood`, or put the `grants` in `workspace
 Then:
 
 ```sh
-blood pkg add github:JellyPork/blood-socketio@v0.1.0 --path socketio --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:JellyPork/blood-socketio@v0.1.1 --path socketio --caps Clock,Fs,Net,Process,Random,Scheduler
 ```
 
 If your package already depends on `http` itself, leave out the first grant and start the other three
@@ -134,8 +134,8 @@ All of them pass.
 
 ## Speed
 
-On my laptop the server spends 5.5 µs of CPU on an acknowledged event, and Node's spends 12.5. For each
-client that receives a broadcast it's 2.2 against 5.1. The [benchmark page](bench/README.md) says how
+On my laptop the server spends 5 µs of CPU on an acknowledged event, and Node's spends 11. For each
+client that receives a broadcast it's 1.9 against 4.5. The [benchmark page](bench/README.md) says how
 I measured that and what it leaves out.
 
 ## More

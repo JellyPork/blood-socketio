@@ -1,15 +1,15 @@
 # Benchmark
 
 `bench/run.sh` loads this server and `socket.io` 4.8.4 on Node 24 in turn, with the same generator
-over WebSocket. Medians of three rounds on 2026-12-26, Intel i5-11400H, Linux 7.3, release build with
-Blood 0.0.24:
+over WebSocket. Medians of three rounds on 2026-12-28, Intel i5-11400H, Linux 7.3, release build with
+Blood 0.0.25:
 
 | Server cost | socketio | socket.io |
 |---|---|---|
-| CPU per acknowledged event | 5.50 µs | 12.50 µs |
-| CPU per client that receives a broadcast | 2.20 µs | 5.13 µs |
+| CPU per acknowledged event | 4.95 µs | 10.85 µs |
+| CPU per client that receives a broadcast | 1.88 µs | 4.48 µs |
 | Memory per idle client | 6 KB | 43 KB |
-| Memory before the first client | 3.4 MB | 64.7 MB |
+| Memory before the first client | 3.4 MB | 66.1 MB |
 
 An acknowledged event carries 64 bytes and comes back whole. There are 200,000 of them, from 100
 clients that each wait for the answer before sending the next. A broadcast goes to a room of 1,000

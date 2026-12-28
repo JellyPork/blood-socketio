@@ -2,7 +2,7 @@
 /// 5, the ones the JavaScript library has used since version 3.
 Package {
     name: "socketio"
-    version: "0.1.0"
+    version: "0.1.1"
     deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
 }
