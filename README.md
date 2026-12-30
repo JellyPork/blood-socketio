@@ -1,5 +1,7 @@
 # socketio
 
+[![BloodPkg](https://bloodpkg.org/badge/jellypork/blood-socketio.svg)](https://bloodpkg.org/pkg/jellypork/blood-socketio/)
+
 `socketio` is a [Socket.IO](https://socket.io) server and client for
 [Blood](https://github.com/anomalyco/blood). Browsers and Node programs connect to it with the usual
 `socket.io-client`, version 3 or 4.
